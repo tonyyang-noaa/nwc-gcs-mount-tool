@@ -1,360 +1,181 @@
 # GCS Bucket Mounting Tool
 
-A Windows PowerShell WPF desktop application suite for mounting Google Cloud Storage (GCS) buckets as local Windows drive letters. It wraps `rclone`, WinFsp, and the Google Cloud CLI (`gcloud`) into an intuitive graphical interface that handles authentication, multi-bucket profile management, drive connection/disconnection, performance tuning, and automated folder lifecycle synchronization.
+`gcs_mount.ps1` is a Windows PowerShell WPF application for mounting Google Cloud Storage buckets as local Windows drive letters. It wraps `rclone`, WinFsp, and the Google Cloud CLI with a small desktop UI so users can sign in, save bucket mount profiles, connect or disconnect drives, and optionally auto-mount selected buckets at Windows login.
 
-The repository provides both source PowerShell scripts and pre-packaged Windows executables:
-- **`GCS_Mounting_Tool.exe`**: The standalone, pre-compiled Windows executable built from `gcs_mount.ps1`. Can be run directly without PowerShell execution policy configuration.
-- **`gcs_mount.ps1`**: The standard user-facing PowerShell source script for everyday mounting, auto-mounting, and automated background folder cleanup.
-- **`gcs_mount_admin.ps1`**: The administrative/maintenance PowerShell script that includes an interactive **Refresh Folder** utility to diagnose and repair folder visibility mismatches between Google Cloud Console and Windows File Explorer.
-- **`network_drive.ico`**: The application icon embedded in packaged executables.
+The repo also includes `gcs_mount_admin.ps1`, an administrative/maintenance variant of the same tool. It keeps the `Refresh Folder` button that was removed from the standard user-facing script.
 
----
+## What It Does
 
-## Table of Contents
+- Mounts one or more Google Cloud Storage buckets as Windows drives.
+- Uses `rclone` with Google Cloud Storage authentication.
+- Stores multiple mount profiles with bucket name, project ID, drive letter, and auto-mount preference.
+- Provides a modernized card-based WPF desktop UI for sign-in, bucket lookup, mount configuration, status pills, quick **Open in Explorer**, connection/disconnection, and global settings.
+- Supports per-drive **Force HTTP/1.1 (Disable HTTP/2)** (`--disable-http2`) and a global HTTP/1.1 default for new drives.
+- Supports **Mount as Network Drive (`--network-mode`)** (enabled by default) and automatic async **VFS directory pre-warming (`vfs/refresh`)** for fast Explorer browsing.
+- Fast application launch with asynchronous Google Cloud auth check, cached executable paths, `.NET DriveInfo` lookups, batched PID snapshots, and non-blocking watcher attachment.
+- Smart `-AutoMount` network-ready startup (mounts as soon as GCS DNS resolves instead of waiting a fixed 20 seconds).
+- Saves settings under `%APPDATA%\GCSMountApp`.
+- Creates a Windows Startup shortcut when one or more mounts are marked for auto-mount.
+- Tunes transfer throughput with configurable rclone settings:
+  - parallel transfers (default `8`)
+  - checkers (default `16`)
+  - per-file buffer size (default `64` MB)
+  - VFS read-ahead (default `256` MB)
+  - multi-thread streams (`1–12` slider, default `8`)
+  - chunk size (default `64` MB)
+- Prompts to remount active drives when Global Settings are saved.
+- See [USER_GUIDE.md](USER_GUIDE.md) for full end-user instructions.
+- Uses rclone VFS caching for mounted-drive behavior.
+- Watches mounted-drive deletes and prunes empty Google Cloud Console folder records so deleted empty folders do not continue to appear in the Cloud Console.
+- Runs root folder reconciliation in the background so the mounted drive and Cloud Console folder view stay aligned for empty root folders.
 
-- [Overview & Architecture](#overview--architecture)
-- [Key Features](#key-features)
-- [Script & Executable Comparison](#script--executable-comparison)
-- [Quick Start with `GCS_Mounting_Tool.exe`](#quick-start-with-gcs_mounting_toolexe)
-- [How Folder Synchronization & Repair Works](#how-folder-synchronization--repair-works)
-  - [Background Delete Cleanup & Root Reconciliation](#background-delete-cleanup--root-reconciliation)
-  - [Manual Folder Repair (Admin Variant)](#manual-folder-repair-admin-variant)
-- [Prerequisites & System Requirements](#prerequisites--system-requirements)
-- [Usage & Execution](#usage--execution)
-  - [Running the Packaged Executable (`GCS_Mounting_Tool.exe`)](#running-the-packaged-executable-gcs_mounting_toolexe)
-  - [Running from PowerShell (`gcs_mount.ps1` / `gcs_mount_admin.ps1`)](#running-from-powershell-gcs_mountps1--gcs_mount_adminps1)
-  - [Auto-Mount Mode (Background Startup)](#auto-mount-mode-background-startup)
-- [First-Time Setup Guide](#first-time-setup-guide)
-- [Packaging PowerShell Scripts to Standalone Executables (`.exe`)](#packaging-powershell-scripts-to-standalone-executables-exe)
-  - [Step 1: Install `ps2exe`](#step-1-install-ps2exe)
-  - [Step 2: Parameter Reference](#step-2-parameter-reference)
-  - [Step 3: Build Commands](#step-3-build-commands)
-- [Configuration & Performance Tuning](#configuration--performance-tuning)
-  - [Global Settings (`settings_multi.json`)](#global-settings-settings_multijson)
-  - [Transfer & Cache Performance Options](#transfer--cache-performance-options)
-- [Runtime Files & Directory Structure](#runtime-files--directory-structure)
-- [Troubleshooting & Diagnostics](#troubleshooting--diagnostics)
+## Requirements
 
----
+- Windows with Windows PowerShell 5.1.
+- WinFsp installed.
+- `rclone.exe` installed.
+- Google Cloud CLI installed with `gcloud.cmd` or `gcloud.ps1` available.
+- Google account permissions for the target GCS buckets.
+- Access to create, list, and delete folder records in buckets that use hierarchical namespace.
 
-## Overview & Architecture
+## Run From PowerShell
 
-Google Cloud Storage is an object store without native filesystem directory concepts, whereas Windows applications and File Explorer require standard hierarchical directory structures. This tool bridges that gap by coordinating three core technologies:
-
-1. **`rclone`**: Interfaces with GCS using OAuth2 authentication and mounts buckets as virtual drives via WinFsp with a full VFS (Virtual File System) read/write cache.
-2. **`WinFsp` (Windows File System Proxy)**: Provides the Windows kernel-level filesystem driver allowing user-mode rclone processes to expose drive letters (e.g., `X:`, `Z:`).
-3. **Google Cloud CLI (`gcloud`)**: Used for querying Cloud Console folder metadata and managing bucket folder records that standard rclone commands cannot directly manipulate.
-
-```
-┌──────────────────────────────────────────────────────────────────┐
-│                    WPF Desktop Application                       │
-│        (GCS_Mounting_Tool.exe / gcs_mount.ps1 / admin)           │
-└───────────────┬───────────────────────────────┬──────────────────┘
-                │                               │
-       ┌────────▼────────┐             ┌────────▼────────┐
-       │   rclone.exe    │             │   gcloud.cmd    │
-       │ (VFS Mount & RC)│             │ (Folder Cleanup │
-       └────────┬────────┘             │  & Reconcile)   │
-                │                      └────────┬────────┘
-       ┌────────▼────────┐                      │
-       │     WinFsp      │                      │
-       │ (Virtual Drive) │                      │
-       └────────┬────────┘                      │
-                │                               │
-                └───────────────┬───────────────┘
-                                │
-                     ┌──────────▼──────────┐
-                     │ Google Cloud Storage│
-                     │    (GCS Bucket)     │
-                     └─────────────────────┘
-```
-
----
-
-## Key Features
-
-- **Pre-Compiled Standalone Binary**: Includes `GCS_Mounting_Tool.exe` for immediate execution without needing PowerShell script execution permissions.
-- **Multi-Drive Profile Management**: Configure and save multiple bucket mount profiles, each with its own bucket name, Google Cloud project ID, assigned drive letter, and auto-mount setting.
-- **Streamlined Google Cloud Authentication**:
-  - Direct browser-based OAuth authentication flow.
-  - Automatic session token validation and persistence across app restarts (users only sign in once).
-  - Built-in "Zombie Killer" process cleaner that terminates stuck rclone authentication processes holding port `53682`.
-- **Pre-Mount Validation Gatekeeper**: Verifies bucket accessibility and user permissions before attempting to mount, preventing dead or hanging drive mappings.
-- **Smart Project ID Interception**: Prompts the user for a project ID when fetching buckets, preventing GCS API rejection errors.
-- **Automated Startup Integration**: Automatically generates or removes a Windows Startup shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\GCSMultiMount.lnk`) based on whether any profiles have auto-mount enabled.
-- **System Tray Minimization**: Minimizes to the Windows system tray with context menu controls ("Open Configuration", "Exit Application") to stay out of the way during daily work.
-- **Granular Performance Tuning**: Full UI controls for adjusting parallel transfers, metadata checkers, memory buffer size, VFS read-ahead, multi-threading, and chunk sizes.
-- **Robust Folder Lifecycle Management**:
-  - Live `FileSystemWatcher` and rclone log monitoring for local delete operations.
-  - Automatic cleanup of empty Cloud Console folder records.
-  - Periodic background root-folder reconciliation.
-
----
-
-## Script & Executable Comparison
-
-| Feature / Aspect | `GCS_Mounting_Tool.exe` / `gcs_mount.ps1` (Standard) | `gcs_mount_admin.ps1` (Admin / Maintenance) |
-| :--- | :--- | :--- |
-| **Target Audience** | General end users, everyday workstations | System administrators, power users, support staff |
-| **Primary Use Case** | Daily mounting, browsing, and auto-mounting GCS buckets | Troubleshooting, bucket maintenance, and folder repair |
-| **UI Layout** | Clean sidebar with `Connect Drive`, `Disconnect Drive`, and `Settings` | Includes an extra **`Refresh Folder`** button (`#3B82F6`) in the sidebar |
-| **Folder Visibility Repair** | Fully automated background cleanup only | Automated background cleanup **plus** interactive manual scanning and repair modal |
-| **VFS Cache Invalidation** | Automatic on mount/unmount | On-demand via `Refresh-MountDirectoryCache` (using rclone Remote Control API) |
-| **Marker Generation** | Automatic upon standard file/folder operations | Manual recursive batch generation for selected Cloud Console folders |
-| **Packaged Binary** | `GCS_Mounting_Tool.exe` | `GCS_Mounting_Tool_Admin.exe` |
-
----
-
-## Quick Start with `GCS_Mounting_Tool.exe`
-
-If you are using the pre-compiled `GCS_Mounting_Tool.exe`, you can start using it immediately without configuring PowerShell execution policies:
-
-1. Double-click **`GCS_Mounting_Tool.exe`** in Windows File Explorer (or run `.\GCS_Mounting_Tool.exe` in terminal).
-2. Follow the [First-Time Setup Guide](#first-time-setup-guide) to configure settings and authenticate.
-3. The executable runs as a native windowed GUI application without a background console window and embeds the `network_drive.ico` icon.
-
----
-
-## How Folder Synchronization & Repair Works
-
-### The Empty Folder Challenge in GCS
-Google Cloud Storage buckets (especially with Hierarchical Namespace enabled) manage folders differently than Windows:
-- **Cloud Console Folders**: Folders created via the web console often exist purely as Cloud Console folder metadata records without any underlying file objects.
-- **rclone Requirement**: `rclone` requires either a real file inside a folder or a zero-byte directory marker object (e.g., `folder/`) to present the folder in Windows File Explorer.
-- **Deleted Folder Lingering**: When a user deletes a folder from Windows File Explorer, Windows/rclone removes the local cached representation, but the GCS Cloud Console folder record may remain visible on the web.
-
-### Background Delete Cleanup & Root Reconciliation
-Both scripts/binaries implement automated background synchronization:
-1. **Delete Watcher (`Start-ConsoleFolderDeleteWatcher`)**:
-   - A `FileSystemWatcher` monitors the mounted drive for folder delete events.
-   - A log watcher monitors the per-drive rclone log (`rclone_<drive>.log`) for rclone VFS deletion events (`Removing directory` / `vfs cache: removed cache file`).
-   - When a deletion is detected, it spawns a background worker (`console_folder_cleanup_worker.ps1`) to run `gcloud storage rm` and `gcloud storage folders delete` on the empty folder records and recursively prune empty parent folders.
-2. **Root Folder Reconciler (`console_folder_root_reconcile_scheduler.ps1`)**:
-   - Runs every 15 seconds in the background.
-   - Compares the top-level folders visible in Windows File Explorer against top-level folders reported by `gcloud storage ls gs://<bucket>/`.
-   - If a root folder is present in the Cloud Console but absent from the mounted drive, it verifies whether cloud objects exist; if the folder is empty, it prunes the Console record.
-
-### Manual Folder Repair (Admin Variant)
-In `gcs_mount_admin.ps1`, the **Refresh Folder** workflow handles the reverse scenario (where folders exist in the Cloud Console but are missing from Windows File Explorer):
-1. Flushes the rclone directory cache using the Remote Control API (`vfs/forget` and `vfs/refresh`).
-2. Prompts the admin to select a parent folder on the mounted drive via a folder picker.
-3. Scans GCS using `gcloud storage ls` and compares it against local subdirectories.
-4. If missing folders are found, presents a selection dialog with checkboxes for each missing folder.
-5. For selected folders, calls `Repair-GcsFolderMarkers`, which uses `rclone mkdir` with compatibility flags (`--gcs-bucket-policy-only --gcs-directory-markers --gcs-object-acl=`) to create zero-byte directory markers.
-6. Refreshes the rclone directory cache so the newly marked folders immediately appear in Windows File Explorer.
-
----
-
-## Prerequisites & System Requirements
-
-1. **Operating System**: Windows 10 / Windows 11 / Windows Server with .NET Framework 4.5+ (and **Windows PowerShell 5.1** if running scripts).
-2. **WinFsp**: Required for mounting drives in Windows. [Download WinFsp](https://winfsp.dev/).
-3. **rclone**: Version 1.58+ recommended. [Download rclone](https://rclone.org/).
-4. **Google Cloud CLI (`gcloud`)**: Required for Console folder cleanup and scanning. [Install gcloud CLI](https://cloud.google.com/sdk/docs/install).
-5. **Permissions**: Google account credentials with Storage Object Admin / Storage Folder Admin permissions on the target GCS buckets.
-
----
-
-## Usage & Execution
-
-### Running the Packaged Executable (`GCS_Mounting_Tool.exe`)
-
-- **Interactive GUI**:
-  ```cmd
-  GCS_Mounting_Tool.exe
-  ```
-- **Auto-Mount Mode (Starts hidden to system tray)**:
-  ```cmd
-  GCS_Mounting_Tool.exe -AutoMount
-  ```
-
-### Running from PowerShell (`gcs_mount.ps1` / `gcs_mount_admin.ps1`)
-
-- **Standard User Script**:
-  ```powershell
-  powershell.exe -ExecutionPolicy Bypass -File .\gcs_mount.ps1
-  ```
-- **Admin Maintenance Script**:
-  ```powershell
-  powershell.exe -ExecutionPolicy Bypass -File .\gcs_mount_admin.ps1
-  ```
-
-### Auto-Mount Mode (Background Startup)
-
-When `-AutoMount` is specified:
-1. The app initializes silently and hides its main window.
-2. It waits 20 seconds for Windows networking, network adapters, and security credentials to initialize.
-3. Mounts all profiles where `AutoMount: true` is saved in `settings_multi.json`.
-4. Resides in the Windows system tray. Users can double-click the tray icon to open the full UI.
-
-The app automatically registers this parameter in your Windows Startup directory when auto-mount is enabled for any profile.
-
----
-
-## First-Time Setup Guide
-
-1. **Launch the Application**: Run `GCS_Mounting_Tool.exe` (or `gcs_mount.ps1`).
-2. **Configure Global Settings**:
-   - Click **Settings** in the bottom-left corner.
-   - If `rclone.exe` or `WinFsp` are not in your system `PATH`, specify their folder paths.
-   - Choose a **Cache Directory** on a drive with ample disk space (e.g., `C:\RcloneCache` or `D:\RcloneCache`).
-   - Click **Save Settings**.
-3. **Authenticate with Google Cloud**:
-   - Click **Sign In to Google Cloud**.
-   - A browser window will open. Select your Google account and grant the requested permissions.
-   - Once complete, the status text will turn green and display `[OK] Signed in as: <email>`.
-4. **Configure a Mount Profile**:
-   - Enter your **Project ID** (e.g., `my-gcp-project-12345`).
-   - Click **Fetch Buckets** to populate the dropdown, or type the bucket name manually.
-   - Select an available **Drive Letter** (e.g., `Z:`).
-   - (Optional) Check **Auto-mount this drive at Windows login**.
-   - Click **Save and Mount**.
-5. **Verify**: Open Windows File Explorer. Your selected drive letter will appear with the bucket name as the volume label.
-
----
-
-## Packaging PowerShell Scripts to Standalone Executables (`.exe`)
-
-You can convert any `.ps1` script in this repository into a standalone Windows `.exe` executable using the `ps2exe` PowerShell module. This bundles the script into a native Windows executable that runs without opening a console window and embeds file metadata and icons.
-
-### Step 1: Install `ps2exe`
-
-Open Windows PowerShell and install `ps2exe` from the PowerShell Gallery (run once):
+Open PowerShell in the project folder and run:
 
 ```powershell
-Install-Module -Name ps2exe -Scope CurrentUser -Force
+powershell.exe -ExecutionPolicy Bypass -File .\gcs_mount.ps1
 ```
 
-### Step 2: Parameter Reference
-
-When compiling GUI PowerShell applications with `Invoke-ps2exe`, the following parameters are critical:
-
-| Parameter | Value | Purpose |
-| :--- | :--- | :--- |
-| `-inputFile` | `.\gcs_mount.ps1` | The source PowerShell script to bundle. |
-| `-outputFile` | `.\GCS_Mounting_Tool.exe` | The destination `.exe` binary path. |
-| `-iconFile` | `.\network_drive.ico` | Embeds the application icon into the compiled `.exe`. |
-| `-noConsole` | Switch | **Mandatory for WPF/GUI apps**. Suppresses the black Windows console/command prompt window on launch. |
-| `-STA` | Switch | **Mandatory for WPF & WinForms**. Forces the executable to run in Single-Threaded Apartment mode required by UI components. |
-| `-title` | String | Sets the application title in Windows file properties. |
-| `-description` | String | Sets the file description in Windows file properties. |
-| `-product` | String | Sets the product name in Windows file properties. |
-| `-version` | String | Version number (e.g., `2.0.0.0`). |
-
-### Step 3: Build Commands
-
-#### 1. Compile Standard User Tool (`GCS_Mounting_Tool.exe`)
+To start in auto-mount mode:
 
 ```powershell
-Invoke-ps2exe `
-    -inputFile .\gcs_mount.ps1 `
-    -outputFile .\GCS_Mounting_Tool.exe `
-    -iconFile .\network_drive.ico `
-    -noConsole `
-    -STA `
-    -title 'GCS Bucket Mounting Tool' `
-    -description 'Google Cloud Storage Drive Mount Tool' `
-    -product 'GCS Bucket Mounting Tool' `
-    -version '2.0.0.0'
+powershell.exe -ExecutionPolicy Bypass -File .\gcs_mount.ps1 -AutoMount
 ```
 
-#### 2. Compile Admin / Maintenance Tool (`GCS_Mounting_Tool_Admin.exe`)
+Auto-mount mode waits briefly, mounts profiles marked for auto-mount, and can start hidden through the Windows Startup shortcut created by the app.
+
+To run the admin/maintenance variant:
 
 ```powershell
-Invoke-ps2exe `
-    -inputFile .\gcs_mount_admin.ps1 `
-    -outputFile .\GCS_Mounting_Tool_Admin.exe `
-    -iconFile .\network_drive.ico `
-    -noConsole `
-    -STA `
-    -title 'GCS Bucket Mounting Tool Admin' `
-    -description 'Google Cloud Storage Drive Mount Tool (Admin Maintenance)' `
-    -product 'GCS Bucket Mounting Tool' `
-    -version '2.0.0.0'
+powershell.exe -ExecutionPolicy Bypass -File .\gcs_mount_admin.ps1
 ```
 
----
+## Script Variants
 
-## Configuration & Performance Tuning
+### `gcs_mount.ps1`
 
-### Global Settings (`settings_multi.json`)
-Settings and profiles are stored in `%APPDATA%\GCSMountApp\settings_multi.json`:
+Use this as the standard user-facing application. It supports authentication, bucket selection, drive mounting, disconnection, auto-mount, transfer tuning, and automatic Cloud Console folder cleanup.
 
-```json
-{
-  "Global": {
-    "RclonePath": "",
-    "WinFspPath": "",
-    "CacheDir": "C:\\RcloneCache",
-    "CacheMaxSize": "20",
-    "CacheMaxAge": "1",
-    "TransferCount": "8",
-    "CheckerCount": "16",
-    "BufferSizeMb": "64",
-    "ReadAheadMb": "256",
-    "MultiThreadStreams": "4",
-    "ChunkSizeMb": "64"
-  },
-  "Mounts": [
-    {
-      "Id": "d3b07384-d113-496e-82d2-8b6529367de8",
-      "BucketName": "my-sample-bucket",
-      "ProjectId": "my-gcp-project",
-      "DriveLetter": "Z:",
-      "AutoMount": true
-    }
-  ]
-}
+This version does not show the `Refresh Folder` button. It is intended for normal daily use so users have a simpler interface and do not need to decide when to run manual folder repair actions.
+
+### `gcs_mount_admin.ps1`
+
+Use this version for administrative maintenance or troubleshooting. It includes everything in `gcs_mount.ps1` plus the `Refresh Folder` button.
+
+The `Refresh Folder` workflow is useful when Google Cloud Console shows folder records that the mounted drive cannot list, especially empty folders created directly in the Cloud Console. It lets an administrator select a mounted-drive parent folder, scan for Console folders missing from the mounted drive, and create rclone-visible compatibility markers for selected folders.
+
+Use `gcs_mount_admin.ps1` when:
+
+- an administrator needs to repair folder visibility between Cloud Console and the mounted drive;
+- empty Cloud Console folders need compatibility markers so rclone can show them;
+- troubleshooting requires the manual folder refresh workflow.
+
+Use `gcs_mount.ps1` when:
+
+- users only need to mount, disconnect, and auto-mount buckets;
+- the simpler production UI is preferred;
+- folder cleanup should be handled automatically in the background.
+
+## First-Time Setup
+
+1. Run `gcs_mount.ps1`.
+2. Open `Settings`.
+3. Set the folder path that contains `rclone.exe`.
+4. Set the WinFsp path if needed.
+5. Choose a cache directory with enough free space.
+6. Adjust transfer performance settings if desired.
+7. Select `Sign In to Google Cloud` and complete the browser authentication flow.
+8. Enter a Google Cloud project ID.
+9. Select `Fetch Buckets`, or type the bucket name manually.
+10. Choose an available drive letter.
+11. Select whether the mount should auto-mount at Windows login.
+12. Save and mount the drive.
+
+## Package As An EXE
+
+The current version is tracked in `VERSION` (currently `2.3.4.0`). Use the included build script to auto-increment the version, sync the window title in `gcs_mount.ps1`, and compile `GCS_Manager.exe` in the root directory with `Invoke-ps2exe`:
+
+```powershell
+# Auto-increment Patch version (e.g. 2.3.4.0 -> 2.3.5.0) and build in root directory
+.\scripts\Build-GcsMountExe.ps1
+
+# Or specify BumpType: None, Patch, Minor, or Major
+.\scripts\Build-GcsMountExe.ps1 -BumpType Minor
 ```
 
-### Transfer & Cache Performance Options
+To package the admin/maintenance variant manually:
 
-| Setting | Default | Recommended Range | Description |
-| :--- | :--- | :--- | :--- |
-| **Cache Directory** | `C:\RcloneCache` | Fast SSD | Local disk folder where rclone stores cached files during reads and writes. |
-| **Max Cache Storage Size (GB)** | `20` | `10` – `500`+ | Maximum disk space used by the VFS cache before older cached items are evicted. |
-| **Cache TTL (Hours)** | `1` | `1` – `24` | Time-To-Live for inactive cached files before deletion from local disk. |
-| **Parallel Transfers** | `8` | `4` – `32` | Number of simultaneous file transfers rclone can perform concurrently (`--transfers`). |
-| **Metadata Checkers** | `16` | `8` – `64` | Number of parallel threads used for directory scans and metadata checks (`--checkers`). |
-| **Buffer per Open File (MB)** | `64` | `16` – `256` | RAM buffer allocated per open file stream (`--buffer-size`). Improves streaming speed. |
-| **VFS Read Ahead (MB)** | `256` | `64` – `1024` | Sequential read-ahead buffer for VFS cache (`--vfs-read-ahead`). Speeds up large sequential reads. |
-| **Multi-thread Streams** | `4` | `2` – `16` | Number of parallel TCP streams used for downloading large files (`--multi-thread-streams`). |
-| **Read Chunk Size (MB)** | `64` | `16` – `128` | Chunk size used for chunked VFS and multi-thread reads (`--vfs-read-chunk-size`). |
+```powershell
+Invoke-ps2exe -inputFile .\gcs_mount_admin.ps1 -outputFile .\GCS_Manager_Admin.exe -noConsole -STA -iconFile .\network_drive.ico -title 'GCS Bucket Mounting Tool Admin' -description 'GCS Bucket Mounting Tool Admin' -product 'GCS Bucket Mounting Tool' -version '2.3.4.0'
+```
 
----
+Run the packaged app with:
 
-## Runtime Files & Directory Structure
+```powershell
+.\GCS_Manager.exe
+```
 
-All application configuration and runtime artifacts reside under `%APPDATA%\GCSMountApp`:
+## Runtime Files
+
+The app writes runtime files to:
 
 ```text
-%APPDATA%\GCSMountApp\
-├── settings_multi.json                       # Saved global settings and mount configurations
-├── rclone.log                               # Main application log and folder cleanup audit log
-├── rclone_<DRIVE>.log                       # Per-drive rclone mount logs (e.g., rclone_Z.log)
-├── auth_debug.log                           # Authentication debug log (created during sign-in)
-├── console_folder_cleanup_worker.ps1        # Auto-generated helper script for folder delete operations
-└── console_folder_root_reconcile_scheduler.ps1 # Auto-generated background scheduler for root folder reconciliation
+%APPDATA%\GCSMountApp
 ```
 
----
+Important files include:
 
-## Troubleshooting & Diagnostics
+- `settings_multi.json`: saved global settings and mount profiles.
+- `rclone.log`: shared app and cleanup log.
+- `rclone_<drive>.log`: per-drive rclone logs.
+- `console_folder_cleanup_worker.ps1`: helper script generated by the app for Cloud Console folder cleanup.
+- `console_folder_root_reconcile_scheduler.ps1`: helper script generated by the app for periodic root folder reconciliation.
 
-- **Browser does not open during authentication**:
-  - The tool includes an automatic "Zombie Killer" to terminate stuck `rclone config` processes holding port `53682`.
-  - If issues persist, check `%APPDATA%\GCSMountApp\auth_debug.log` or manually verify no other service is binding port `53682`.
-- **Drive does not mount or letters are missing**:
-  - Verify that **WinFsp** is installed and running.
-  - Verify that the target drive letter is not mapped as a network share (`net use`) or virtual drive (`subst`).
-- **Fetch Buckets fails**:
-  - Ensure you have entered a valid Google Cloud **Project ID**.
-  - Verify your Google Cloud account has `storage.buckets.list` permissions in that project.
-- **Empty folders created in Google Cloud Console do not appear in File Explorer**:
-  - Use `gcs_mount_admin.ps1` (or `GCS_Mounting_Tool_Admin.exe`), click **Refresh Folder**, select the parent folder, and apply the repair markers.
-- **Recently deleted empty folder still shows in Cloud Console**:
-  - The background reconciliation runs every 15 seconds. Wait a few moments, then refresh the Google Cloud Console web page.
-  - Check `%APPDATA%\GCSMountApp\rclone.log` to view folder cleanup activity.
-- **High Disk or Memory Usage**:
-  - Open **Settings** and reduce `Max Cache Storage Size (GB)`, `Buffer per Open File (MB)`, or `Read Chunk Size (MB)`.
+## Folder Delete Behavior
 
+Google Cloud Storage hierarchical namespace buckets can show empty folder records in the Cloud Console even after a mounted drive no longer shows that folder. This app treats the mounted drive as the user-facing source of truth for empty folders.
+
+When files or folders are deleted from the mounted drive, the app queues cleanup work through `gcloud storage` to remove empty folder records. It also periodically compares root folders visible in the mounted drive against root folders visible in the Cloud Console and prunes Console-only empty root folders.
+
+The cleanup is intentionally conservative around non-empty folders. Folders with remaining cloud contents are kept.
+
+## Transfer Performance Settings
+
+Use `Settings` to adjust performance-related values:
+
+- `Parallel Transfers`: number of simultaneous file transfers.
+- `Checkers`: number of parallel metadata checks.
+- `Buffer per Open File (MB)`: memory buffer used by rclone for each open file.
+- `VFS Read Ahead (MB)`: amount of data rclone reads ahead for mounted-drive reads.
+- `Multi-thread Streams`: number of streams for larger downloads.
+- `Chunk Size (MB)`: read chunk size for VFS reads.
+
+Higher values can improve throughput on fast networks, but they can also increase memory usage, API activity, and local cache pressure.
+
+## Troubleshooting
+
+- If authentication does not open a browser, close stale `rclone config` processes and try signing in again.
+- If a drive does not appear, confirm WinFsp is installed and the selected drive letter is available.
+- If bucket fetch fails, confirm the project ID and Google account permissions.
+- If a mounted drive is slow, review cache location, cache size, transfer settings, and available disk space.
+- If Cloud Console still shows a recently deleted empty folder, wait for the background reconciliation cycle and refresh the Cloud Console page.
+- Check `%APPDATA%\GCSMountApp\rclone.log` for cleanup and mount status messages.
+
+## Main Script
+
+The application is implemented in:
+
+```text
+gcs_mount.ps1
+gcs_mount_admin.ps1
+```

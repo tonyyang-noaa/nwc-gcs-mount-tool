@@ -1,6 +1,8 @@
-<#
+﻿<#
 .SYNOPSIS
     GCS Bucket Mounting Tool
+.VERSION
+    2.1.0
 .DESCRIPTION
     A lightweight WPF tool to manage and auto-mount multiple GCS buckets.
     - FETCH FIX: Intercepts blank Project IDs during Fetch and prompts the user, preventing GCS API rejection errors.
@@ -66,8 +68,15 @@ function Get-DefaultGlobalConfig {
         CheckerCount = "16"
         BufferSizeMb = "64"
         ReadAheadMb = "256"
-        MultiThreadStreams = "4"
+        MultiThreadStreams = "8"
         ChunkSizeMb = "64"
+        DirCacheTimeMin = "5"
+        AttrTimeoutSec = "10"
+        FastFingerprint = "True"
+        NoChecksum = "False"
+        NoModtime = "False"
+        DisableHttp2 = "False"
+        NetworkMode = "False"
     }
 }
 
@@ -76,7 +85,7 @@ function New-DefaultAppConfig {
     return [PSCustomObject]@{ Global = [PSCustomObject]$globalDefaults; Mounts = @() }
 }
 
-function Ensure-ConfigDefaults($Config) {
+function Set-ConfigDefaults($Config) {
     if (-not $Config) { return New-DefaultAppConfig }
 
     $globalDefaults = Get-DefaultGlobalConfig
@@ -130,12 +139,25 @@ function Convert-ToPositiveIntegerText {
     return $Default
 }
 
-function Load-Config {
+function Convert-ToBoolText {
+    param(
+        [object]$Value,
+        [string]$Default = "False"
+    )
+
+    $text = ([string]$Value).Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) { return $Default }
+    if ($text -match '^(?i:true|1|yes|on)$') { return "True" }
+    if ($text -match '^(?i:false|0|no|off)$') { return "False" }
+    return $Default
+}
+
+function Import-Config {
     if (Test-Path $configFile) {
         try {
             $json = Get-Content $configFile -Raw | ConvertFrom-Json
             if ($null -eq $json.Mounts) { return New-DefaultAppConfig }
-            return Ensure-ConfigDefaults $json
+            return Set-ConfigDefaults $json
         } catch { }
     }
     return New-DefaultAppConfig
@@ -145,7 +167,7 @@ function Save-Config {
     $global:appConfig | ConvertTo-Json -Depth 4 | Set-Content $configFile
 }
 
-$global:appConfig = Load-Config
+$global:appConfig = Import-Config
 $global:CurrentEditId = "NEW"
 
 # --- 4. Core System Functions ---
@@ -155,24 +177,66 @@ function Get-MountLogPath($DriveLetter) {
     return "$configPath\rclone_$letter.log"
 }
 
-function Get-RcloneExe {
-    $rExe = $global:appConfig.Global.RclonePath
-    $envPath = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-    if ($rExe) { $envPath += ";$rExe" }
-    $env:Path = $envPath
+$global:CachedRcloneExe = $null
+$global:CachedRclonePathKey = $null
+$global:CachedGcloudExe = $null
+$global:GcloudExeChecked = $false
 
-    $rCmd = if (Get-Command "rclone.exe" -ErrorAction SilentlyContinue) { (Get-Command "rclone.exe").Source } elseif (Test-Path "$rExe\rclone.exe") { "$rExe\rclone.exe" } else { $null }
+function Reset-CachedExePaths {
+    $global:CachedRcloneExe = $null
+    $global:CachedRclonePathKey = $null
+    $global:CachedGcloudExe = $null
+    $global:GcloudExeChecked = $false
+}
+
+function Get-RcloneExe {
+    $rExe = if ($global:appConfig -and $global:appConfig.Global) { [string]$global:appConfig.Global.RclonePath } else { "" }
+    if ($global:CachedRcloneExe -and $global:CachedRclonePathKey -eq $rExe -and (Test-Path $global:CachedRcloneExe)) {
+        return $global:CachedRcloneExe
+    }
+
+    if ($rExe -and (Test-Path "$rExe\rclone.exe")) {
+        $global:CachedRcloneExe = "$rExe\rclone.exe"
+        $global:CachedRclonePathKey = $rExe
+        return $global:CachedRcloneExe
+    }
+
+    $rCmdObj = Get-Command "rclone.exe" -ErrorAction SilentlyContinue
+    if (-not $rCmdObj) {
+        $envPath = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+        if ($rExe) { $envPath += ";$rExe" }
+        $env:Path = $envPath
+        $rCmdObj = Get-Command "rclone.exe" -ErrorAction SilentlyContinue
+    }
+
+    $rCmd = if ($rCmdObj) { $rCmdObj.Source } elseif ($rExe -and (Test-Path "$rExe\rclone.exe")) { "$rExe\rclone.exe" } else { $null }
+    $global:CachedRcloneExe = $rCmd
+    $global:CachedRclonePathKey = $rExe
     return $rCmd
 }
 
-function Get-MountPID($DriveLetter) {
-    if ([string]::IsNullOrWhiteSpace($DriveLetter)) { return $null }
+function Get-ActiveMountPidMap {
+    $map = @{}
+    if (-not (Get-Process -Name "rclone" -ErrorAction SilentlyContinue)) { return $map }
+
     $procs = Get-CimInstance Win32_Process -Filter "Name='rclone.exe'" -ErrorAction SilentlyContinue
     if ($procs) {
         foreach ($p in $procs) {
-            if ($p.CommandLine -match "(?i)\s$DriveLetter\s") { return $p.ProcessId }
+            if ($p.CommandLine -match "(?i)\s([A-Z]:)\s") {
+                $map[$Matches[1].ToUpperInvariant()] = $p.ProcessId
+            }
         }
     }
+    return $map
+}
+
+function Get-MountPID($DriveLetter, $PidMap = $null) {
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) { return $null }
+    $key = $DriveLetter.Trim().ToUpperInvariant()
+    if (-not $key.EndsWith(":")) { $key += ":" }
+
+    $map = if ($null -ne $PidMap) { $PidMap } else { Get-ActiveMountPidMap }
+    if ($map.ContainsKey($key)) { return $map[$key] }
     return $null
 }
 
@@ -184,16 +248,20 @@ function Get-RcloneRcPort($DriveLetter) {
 }
 
 function Get-GcloudExe {
+    if ($global:GcloudExeChecked) { return $global:CachedGcloudExe }
+    $global:GcloudExeChecked = $true
+
     $gCmd = Get-Command "gcloud.cmd" -ErrorAction SilentlyContinue
-    if ($gCmd) { return $gCmd.Source }
+    if ($gCmd) { $global:CachedGcloudExe = $gCmd.Source; return $global:CachedGcloudExe }
 
     $gPs = Get-Command "gcloud.ps1" -ErrorAction SilentlyContinue
-    if ($gPs) { return $gPs.Source }
+    if ($gPs) { $global:CachedGcloudExe = $gPs.Source; return $global:CachedGcloudExe }
 
+    $global:CachedGcloudExe = $null
     return $null
 }
 
-function Normalize-GcsFolderPath($PathText) {
+function ConvertTo-GcsFolderPath($PathText) {
     if ([string]::IsNullOrWhiteSpace($PathText)) { return "" }
 
     $path = $PathText.Trim().Replace('\', '/')
@@ -215,50 +283,11 @@ function Get-GcsParentFolderPath($PathText) {
     $lastSlash = $path.LastIndexOf('/')
     if ($lastSlash -lt 0) { return "" }
 
-    return Normalize-GcsFolderPath $path.Substring(0, $lastSlash)
+    return ConvertTo-GcsFolderPath $path.Substring(0, $lastSlash)
 }
 
 function Get-GcsCompatibilityArgs {
     return "--gcs-bucket-policy-only --gcs-directory-markers --gcs-object-acl="
-}
-
-function Convert-MountPathToBucketRelativePath($MountConfig, $SelectedPath) {
-    if (-not $MountConfig -or [string]::IsNullOrWhiteSpace($SelectedPath)) {
-        return [PSCustomObject]@{ Success = $false; Path = ""; Message = "No folder was selected." }
-    }
-
-    $driveRoot = "$($MountConfig.DriveLetter.TrimEnd(':')):\"
-    $selectedFullPath = [System.IO.Path]::GetFullPath($SelectedPath)
-    $driveFullPath = [System.IO.Path]::GetFullPath($driveRoot)
-
-    if (-not $selectedFullPath.StartsWith($driveFullPath, [System.StringComparison]::OrdinalIgnoreCase)) {
-        return [PSCustomObject]@{ Success = $false; Path = ""; Message = "Select a folder from the mounted drive $($MountConfig.DriveLetter)." }
-    }
-
-    $relativePath = $selectedFullPath.Substring($driveFullPath.Length).Trim('\', '/')
-    $relativePath = $relativePath.Replace('\', '/')
-    return [PSCustomObject]@{ Success = $true; Path = $relativePath; Message = "" }
-}
-
-function Select-RefreshParentFolder($MountConfig) {
-    if (-not $MountConfig -or [string]::IsNullOrWhiteSpace($MountConfig.DriveLetter)) {
-        return [PSCustomObject]@{ Success = $false; Cancelled = $false; Path = ""; Message = "No mounted drive was selected." }
-    }
-
-    $driveRoot = "$($MountConfig.DriveLetter.TrimEnd(':')):\"
-    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dialog.Description = "Select the parent folder to scan for Google Console folders that are missing from File Explorer."
-    $dialog.ShowNewFolderButton = $false
-    $dialog.RootFolder = [System.Environment+SpecialFolder]::MyComputer
-    if (Test-Path $driveRoot) { $dialog.SelectedPath = $driveRoot }
-
-    $result = $dialog.ShowDialog()
-    if ($result -ne [System.Windows.Forms.DialogResult]::OK) {
-        return [PSCustomObject]@{ Success = $false; Cancelled = $true; Path = ""; Message = "" }
-    }
-
-    $converted = Convert-MountPathToBucketRelativePath $MountConfig $dialog.SelectedPath
-    return [PSCustomObject]@{ Success = $converted.Success; Cancelled = $false; Path = $converted.Path; Message = $converted.Message }
 }
 
 function Stop-ConsoleFolderDeleteWatcher($DriveLetter) {
@@ -309,7 +338,7 @@ function Stop-AllConsoleFolderDeleteWatchers {
     }
 }
 
-function Ensure-ConsoleFolderCleanupWorker {
+function Initialize-ConsoleFolderCleanupWorker {
     $workerPath = Join-Path $configPath "console_folder_cleanup_worker.ps1"
     $workerScript = @'
 param(
@@ -326,7 +355,7 @@ function Write-CleanupLog($Level, $Message) {
     Add-Content -Path $LogPath -Value "$(Get-Date -Format 'yyyy/MM/dd HH:mm:ss') $Level : $Message" -ErrorAction SilentlyContinue
 }
 
-function Normalize-GcsFolderPath($PathText) {
+function ConvertTo-GcsFolderPath($PathText) {
     if ([string]::IsNullOrWhiteSpace($PathText)) { return "" }
     $path = $PathText.Trim().Replace('\', '/')
     $path = $path -replace '^gs://[^/]+/', ''
@@ -343,7 +372,7 @@ function Get-GcsParentFolderPath($PathText) {
     if ([string]::IsNullOrWhiteSpace($path)) { return "" }
     $lastSlash = $path.LastIndexOf('/')
     if ($lastSlash -lt 0) { return "" }
-    return Normalize-GcsFolderPath $path.Substring(0, $lastSlash)
+    return ConvertTo-GcsFolderPath $path.Substring(0, $lastSlash)
 }
 
 function Invoke-GcloudStorageCommandWithRetry {
@@ -394,7 +423,7 @@ function Invoke-GcloudStorageCommandWithRetry {
 }
 
 function Get-ConsoleFolderChildren($FolderPath) {
-    $folderPath = Normalize-GcsFolderPath $FolderPath
+    $folderPath = ConvertTo-GcsFolderPath $FolderPath
     if ([string]::IsNullOrWhiteSpace($folderPath)) { return @() }
 
     $folderUrl = "gs://$BucketName/$folderPath"
@@ -404,7 +433,7 @@ function Get-ConsoleFolderChildren($FolderPath) {
 
     $children = @()
     foreach ($line in ($res.Output -split "\r?\n")) {
-        $folder = Normalize-GcsFolderPath $line
+        $folder = ConvertTo-GcsFolderPath $line
         if ([string]::IsNullOrWhiteSpace($folder) -or $folder -eq $folderPath) { continue }
         $children += $folder
     }
@@ -424,7 +453,7 @@ function Get-ConsoleRootFolderRecords {
         $entry = $line.Trim()
         if ([string]::IsNullOrWhiteSpace($entry) -or $entry -notmatch '^gs://' -or -not $entry.EndsWith('/')) { continue }
 
-        $folder = Normalize-GcsFolderPath $entry
+        $folder = ConvertTo-GcsFolderPath $entry
         if ([string]::IsNullOrWhiteSpace($folder)) { continue }
 
         $folderName = $folder.TrimEnd('/')
@@ -449,7 +478,7 @@ function Get-ConsoleRootFolderRecords {
 }
 
 function Test-ConsoleFolderHasCloudChildren($FolderPath) {
-    $folderPath = Normalize-GcsFolderPath $FolderPath
+    $folderPath = ConvertTo-GcsFolderPath $FolderPath
     if ([string]::IsNullOrWhiteSpace($folderPath)) { return $true }
 
     $folderUrl = "gs://$BucketName/$folderPath"
@@ -475,7 +504,7 @@ function Invoke-ConsoleFolderDeleteCleanup {
         [bool]$DeleteContents = $true
     )
 
-    $folderPath = Normalize-GcsFolderPath $FolderPath
+    $folderPath = ConvertTo-GcsFolderPath $FolderPath
     if ([string]::IsNullOrWhiteSpace($folderPath)) { return $false }
 
     $folderUrl = "gs://$BucketName/$folderPath"
@@ -504,7 +533,7 @@ function Invoke-ConsoleFolderDeleteCleanup {
 }
 
 function Invoke-ConsoleFolderPruneEmptyParents($FolderPath) {
-    $folderPath = Normalize-GcsFolderPath $FolderPath
+    $folderPath = ConvertTo-GcsFolderPath $FolderPath
     while (-not [string]::IsNullOrWhiteSpace($folderPath)) {
         if (Test-ConsoleFolderHasCloudChildren $folderPath) {
             Write-CleanupLog "INFO " "Console folder prune stopped at non-empty folder: gs://$BucketName/$folderPath"
@@ -561,7 +590,7 @@ Start-Sleep -Seconds 3
 if ($Mode -eq "ReconcileRoot") {
     Invoke-ConsoleRootFolderReconcile
 } elseif ($Mode -eq "Folder") {
-    $folderPath = Normalize-GcsFolderPath $RelativePath
+    $folderPath = ConvertTo-GcsFolderPath $RelativePath
     if (-not [string]::IsNullOrWhiteSpace($folderPath)) {
         Invoke-ConsoleFolderDeleteCleanup $folderPath $true | Out-Null
         Invoke-ConsoleFolderPruneEmptyParents (Get-GcsParentFolderPath $folderPath)
@@ -575,7 +604,7 @@ if ($Mode -eq "ReconcileRoot") {
     return $workerPath
 }
 
-function Ensure-ConsoleFolderRootReconcileScheduler {
+function Initialize-ConsoleFolderRootReconcileScheduler {
     $schedulerPath = Join-Path $configPath "console_folder_root_reconcile_scheduler.ps1"
     $schedulerScript = @'
 param(
@@ -664,204 +693,64 @@ function Start-ConsoleFolderRootReconcileProcess($EventData) {
     }
 }
 
-function Invoke-GcloudStorageCommandWithRetry {
-    param(
-        [object]$EventData,
-        [string]$StepName,
-        [string]$CommandArgs,
-        [bool]$LogFailure = $true
-    )
+$global:PendingWatcherTimers = @{}
 
-    $notFoundPattern = "(?i)(not found|matched no|no urls matched|does not exist|404)"
-    $combinedText = ""
-
-    foreach ($attempt in 1..3) {
-        $tmpOut = [System.IO.Path]::GetTempFileName()
-        $tmpErr = [System.IO.Path]::GetTempFileName()
-        try {
-            $proc = Start-Process -FilePath $EventData.GcloudPath -ArgumentList $CommandArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
-            if (-not $proc.WaitForExit(60000)) {
-                try { $proc.Kill() } catch { }
-                $combinedText = "Timed out after 60 seconds while running: $CommandArgs"
-                if ($attempt -lt 3) { Start-Sleep -Seconds $attempt }
-                continue
-            }
-
-            $outText = Get-Content $tmpOut -Raw -ErrorAction SilentlyContinue
-            $errText = Get-Content $tmpErr -Raw -ErrorAction SilentlyContinue
-            $combinedText = "$errText`n$outText"
-
-            if ($proc.ExitCode -eq 0) {
-                return [PSCustomObject]@{ Success = $true; NotFound = $false; Output = $outText; Error = $errText; Text = $combinedText }
-            }
-
-            if ($combinedText -match $notFoundPattern) {
-                return [PSCustomObject]@{ Success = $true; NotFound = $true; Output = $outText; Error = $errText; Text = $combinedText }
-            }
-
-            if ($attempt -lt 3) { Start-Sleep -Seconds $attempt }
-        } catch {
-            $combinedText = "$_"
-            if ($attempt -lt 3) { Start-Sleep -Seconds $attempt }
-        } finally {
-            Remove-Item $tmpOut, $tmpErr -Force -ErrorAction SilentlyContinue
-        }
-    }
-
-    if ($LogFailure) {
-        Add-Content -Path $EventData.LogPath -Value "$(Get-Date -Format 'yyyy/MM/dd HH:mm:ss') WARN  : Failed $StepName : $combinedText" -ErrorAction SilentlyContinue
-    }
-    return [PSCustomObject]@{ Success = $false; NotFound = $false; Output = ""; Error = $combinedText; Text = $combinedText }
-}
-
-function Get-ConsoleFolderChildren($EventData, $RelativePath) {
-    if (-not $EventData -or [string]::IsNullOrWhiteSpace($RelativePath)) { return @() }
-
-    $relativePath = Normalize-GcsFolderPath $RelativePath
-    if ([string]::IsNullOrWhiteSpace($relativePath)) { return @() }
-
-    $folderUrl = "gs://$($EventData.BucketName)/$relativePath"
-    $projectArg = if ([string]::IsNullOrWhiteSpace($EventData.ProjectId)) { "" } else { " --project `"$($EventData.ProjectId)`"" }
-    $res = Invoke-GcloudStorageCommandWithRetry $EventData "listing Console child folders for $folderUrl" "storage folders list `"$folderUrl`" --format `"value(uri())`" --quiet$projectArg" $false
-    if (-not $res.Success -or $res.NotFound) { return @() }
-
-    $children = @()
-    foreach ($line in ($res.Output -split "\r?\n")) {
-        $folder = Normalize-GcsFolderPath $line
-        if ([string]::IsNullOrWhiteSpace($folder)) { continue }
-        if ($folder -eq $relativePath) { continue }
-        $children += $folder
-    }
-
-    return @($children | Sort-Object -Unique)
-}
-
-function Invoke-ConsoleChildFolderRecordDelete($EventData, $RelativePath) {
-    if (-not $EventData -or [string]::IsNullOrWhiteSpace($RelativePath)) { return }
-
-    $relativePath = Normalize-GcsFolderPath $RelativePath
-    if ([string]::IsNullOrWhiteSpace($relativePath)) { return }
-
-    foreach ($childFolder in @(Get-ConsoleFolderChildren $EventData $relativePath)) {
-        Invoke-ConsoleChildFolderRecordDelete $EventData $childFolder
-        Invoke-ConsoleFolderDeleteCleanup $EventData $childFolder $false | Out-Null
-    }
-}
-
-function Test-ConsoleFolderHasCloudChildren($EventData, $RelativePath) {
-    if (-not $EventData -or [string]::IsNullOrWhiteSpace($RelativePath)) { return $true }
-
-    $relativePath = Normalize-GcsFolderPath $RelativePath
-    if ([string]::IsNullOrWhiteSpace($relativePath)) { return $true }
-
-    $folderUrl = "gs://$($EventData.BucketName)/$relativePath"
-    $folderKey = $folderUrl.TrimEnd('/')
-    $projectArg = if ([string]::IsNullOrWhiteSpace($EventData.ProjectId)) { "" } else { " --project `"$($EventData.ProjectId)`"" }
-    $res = Invoke-GcloudStorageCommandWithRetry $EventData "checking folder contents for $folderUrl" "storage ls `"$folderUrl**`" --quiet$projectArg"
-
-    if (-not $res.Success) { return $true }
-    if ($res.NotFound) { return $false }
-
-    foreach ($line in ($res.Output -split "\r?\n")) {
-        $entry = $line.Trim()
-        if ([string]::IsNullOrWhiteSpace($entry) -or $entry -notmatch '^gs://') { continue }
-        if ($entry.TrimEnd('/') -eq $folderKey) { continue }
-        return $true
-    }
-
-    return $false
-}
-
-function Invoke-ConsoleFolderDeleteCleanup {
-    param(
-        [object]$EventData,
-        [string]$RelativePath,
-        [bool]$DeleteContents = $true
-    )
-
-    if (-not $EventData -or [string]::IsNullOrWhiteSpace($RelativePath)) { return }
-
-    $relativePath = $RelativePath.Trim('\', '/').Replace('\', '/')
-    if ([string]::IsNullOrWhiteSpace($relativePath)) { return }
-
-    $folderUrl = "gs://$($EventData.BucketName)/$relativePath/"
-    $projectArg = if ([string]::IsNullOrWhiteSpace($EventData.ProjectId)) { "" } else { " --project `"$($EventData.ProjectId)`"" }
-    $allStepsComplete = $true
-
-    if ($DeleteContents) {
-        $contentRes = Invoke-GcloudStorageCommandWithRetry $EventData "deleting remaining folder contents for $folderUrl" "storage rm `"$folderUrl**`" --recursive --continue-on-error --quiet$projectArg"
-        if (-not $contentRes.Success) { $allStepsComplete = $false }
-
-        Invoke-ConsoleChildFolderRecordDelete $EventData $relativePath
-    }
-
-    $deleteSteps = @(
-        [PSCustomObject]@{ Name = "folder marker"; Args = "storage rm `"$folderUrl`" --quiet$projectArg" },
-        [PSCustomObject]@{ Name = "Console folder record"; Args = "storage folders delete `"$folderUrl`" --quiet$projectArg" }
-    )
-
-    foreach ($step in $deleteSteps) {
-        $res = Invoke-GcloudStorageCommandWithRetry $EventData "deleting $($step.Name) for $folderUrl" $step.Args
-        if (-not $res.Success) {
-            $allStepsComplete = $false
-        }
-    }
-
-    Add-Content -Path $EventData.LogPath -Value "$(Get-Date -Format 'yyyy/MM/dd HH:mm:ss') INFO  : Console folder delete checked: $folderUrl" -ErrorAction SilentlyContinue
-    return $allStepsComplete
-}
-
-function Invoke-ConsoleFolderPruneEmptyParents($EventData, $RelativePath) {
-    if (-not $EventData -or [string]::IsNullOrWhiteSpace($RelativePath)) { return }
-
-    $folderPath = Normalize-GcsFolderPath $RelativePath
-    while (-not [string]::IsNullOrWhiteSpace($folderPath)) {
-        if (Test-ConsoleFolderHasCloudChildren $EventData $folderPath) {
-            Add-Content -Path $EventData.LogPath -Value "$(Get-Date -Format 'yyyy/MM/dd HH:mm:ss') INFO  : Console folder prune stopped at non-empty folder: gs://$($EventData.BucketName)/$folderPath" -ErrorAction SilentlyContinue
-            break
-        }
-
-        $deleted = Invoke-ConsoleFolderDeleteCleanup $EventData $folderPath $false
-        if (-not $deleted) { break }
-
-        Add-Content -Path $EventData.LogPath -Value "$(Get-Date -Format 'yyyy/MM/dd HH:mm:ss') INFO  : Empty Console folder pruned: gs://$($EventData.BucketName)/$folderPath" -ErrorAction SilentlyContinue
-        $folderPath = Get-GcsParentFolderPath $folderPath
-    }
-}
-
-function Invoke-ConsoleDeletedFolderCleanup($EventData, $RelativePath) {
-    if (-not $EventData -or [string]::IsNullOrWhiteSpace($RelativePath)) { return }
-
-    $folderPath = Normalize-GcsFolderPath $RelativePath
-    if ([string]::IsNullOrWhiteSpace($folderPath)) { return }
-
-    Invoke-ConsoleFolderDeleteCleanup $EventData $folderPath $true | Out-Null
-    Invoke-ConsoleFolderPruneEmptyParents $EventData (Get-GcsParentFolderPath $folderPath)
-}
-
-function Invoke-ConsoleDeletedFileCleanup($EventData, $RelativePath) {
-    if (-not $EventData -or [string]::IsNullOrWhiteSpace($RelativePath)) { return }
-
-    $parentPath = Get-GcsParentFolderPath $RelativePath
-    if ([string]::IsNullOrWhiteSpace($parentPath)) { return }
-
-    Invoke-ConsoleFolderPruneEmptyParents $EventData $parentPath
+function Invoke-VfsPrewarm($DriveLetter) {
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) { return }
+    $rcPort = Get-RcloneRcPort $DriveLetter
+    try {
+        Invoke-RestMethod -Uri "http://127.0.0.1:$rcPort/vfs/refresh?recursive=true&_async=true" -Method Post -TimeoutSec 2 -ErrorAction Stop | Out-Null
+    } catch { }
 }
 
 function Start-ConsoleFolderDeleteWatcher($MountConfig) {
     if (-not $MountConfig -or [string]::IsNullOrWhiteSpace($MountConfig.DriveLetter) -or [string]::IsNullOrWhiteSpace($MountConfig.BucketName)) { return }
 
+    $driveKey = $MountConfig.DriveLetter.Trim().ToUpperInvariant()
+    if ($global:PendingWatcherTimers.ContainsKey($driveKey)) {
+        try { $global:PendingWatcherTimers[$driveKey].Stop() } catch { }
+        $global:PendingWatcherTimers.Remove($driveKey)
+    }
+
+    $driveRoot = "$($MountConfig.DriveLetter.TrimEnd(':')):\"
+    if (-not (Test-Path $driveRoot)) {
+        if ($AutoMount -or $null -eq $window -or $global:WindowClosed) {
+            for ($i = 0; $i -lt 20 -and -not (Test-Path $driveRoot); $i++) { Start-Sleep -Milliseconds 250 }
+            if (-not (Test-Path $driveRoot)) { return }
+        } else {
+            $timer = New-Object System.Windows.Threading.DispatcherTimer
+            $timer.Interval = [TimeSpan]::FromMilliseconds(400)
+            $state = [PSCustomObject]@{ MountConfig = $MountConfig; DriveRoot = $driveRoot; DriveKey = $driveKey; Attempts = 0 }
+            $timer.Tag = $state
+            $timer.Add_Tick({
+                param($sender, $e)
+                $s = $sender.Tag
+                $s.Attempts++
+                if (Test-Path $s.DriveRoot) {
+                    $sender.Stop()
+                    if ($global:PendingWatcherTimers.ContainsKey($s.DriveKey)) { $global:PendingWatcherTimers.Remove($s.DriveKey) }
+                    Invoke-VfsPrewarm $s.MountConfig.DriveLetter
+                    Start-ConsoleFolderDeleteWatcher $s.MountConfig
+                    Update-Sidebar
+                } elseif ($s.Attempts -ge 25 -or $global:WindowClosed) {
+                    $sender.Stop()
+                    if ($global:PendingWatcherTimers.ContainsKey($s.DriveKey)) { $global:PendingWatcherTimers.Remove($s.DriveKey) }
+                    if (-not $global:WindowClosed) { Update-Sidebar }
+                }
+            })
+            $global:PendingWatcherTimers[$driveKey] = $timer
+            $timer.Start()
+            return
+        }
+    }
+
+    Invoke-VfsPrewarm $MountConfig.DriveLetter
+
     $gCmd = Get-GcloudExe
     if (-not $gCmd) { return }
 
-    $driveRoot = "$($MountConfig.DriveLetter.TrimEnd(':')):\"
-    for ($i = 0; $i -lt 20 -and -not (Test-Path $driveRoot); $i++) {
-        Start-Sleep -Milliseconds 500
-    }
-    if (-not (Test-Path $driveRoot)) { return }
-
     Stop-ConsoleFolderDeleteWatcher $MountConfig.DriveLetter
-    $cleanupWorkerPath = Ensure-ConsoleFolderCleanupWorker
+    $cleanupWorkerPath = Initialize-ConsoleFolderCleanupWorker
 
     $watcher = New-Object System.IO.FileSystemWatcher
     $watcher.Path = $driveRoot
@@ -971,7 +860,7 @@ function Start-ConsoleFolderDeleteWatcher($MountConfig) {
     Add-Content -Path $global:logPath -Value "$(Get-Date -Format 'yyyy/MM/dd HH:mm:ss') INFO  : Console folder delete watcher started for $($MountConfig.DriveLetter)" -ErrorAction SilentlyContinue
 
     $rootReconcileProcess = $null
-    $schedulerPath = Ensure-ConsoleFolderRootReconcileScheduler
+    $schedulerPath = Initialize-ConsoleFolderRootReconcileScheduler
     $powerShellExe = (Get-Command "powershell.exe" -ErrorAction SilentlyContinue).Source
     if ($powerShellExe -and (Test-Path $schedulerPath)) {
         $driveRootArg = ([string]$data.DriveRoot).Replace('\', '/')
@@ -1009,312 +898,38 @@ function Start-ConsoleFolderDeleteWatcher($MountConfig) {
     Start-ConsoleFolderRootReconcileProcess $data
 }
 
-function Get-RcloneFoldersUnderPath($MountConfig, $ParentPath) {
-    $rCmd = Get-RcloneExe
-    if (-not $rCmd) { return [PSCustomObject]@{ Success = $false; Folders = @(); Message = "Rclone not found." } }
-
-    $bucketName = $MountConfig.BucketName
-    $parent = Normalize-GcsFolderPath $ParentPath
-    $remotePath = if ([string]::IsNullOrWhiteSpace($parent)) { "gcs_base:$bucketName" } else { "gcs_base:$bucketName/$parent" }
-    $projFlag = if ([string]::IsNullOrWhiteSpace($MountConfig.ProjectId)) { "" } else { "--gcs-project-number `"$($MountConfig.ProjectId)`"" }
-
-    $gcsCompatArgs = Get-GcsCompatibilityArgs
-    $res = Invoke-SilentProcess $rCmd "lsf `"$remotePath`" --dirs-only --format p $gcsCompatArgs $projFlag"
-    if ($res.ExitCode -ne 0) { return [PSCustomObject]@{ Success = $false; Folders = @(); Message = $res.Error } }
-
-    $folders = @()
-    foreach ($line in ($res.Output -split "\r?\n")) {
-        $name = $line.Trim()
-        if ([string]::IsNullOrWhiteSpace($name) -or $name -notmatch '/$') { continue }
-        $folders += (Normalize-GcsFolderPath "$parent$name")
-    }
-
-    return [PSCustomObject]@{ Success = $true; Folders = @($folders); Message = "" }
-}
-
-function Get-MountedDriveFoldersUnderPath($MountConfig, $ParentPath) {
-    if (-not $MountConfig -or [string]::IsNullOrWhiteSpace($MountConfig.DriveLetter)) {
-        return [PSCustomObject]@{ Success = $false; Folders = @(); Message = "No mounted drive was selected." }
-    }
-
-    $driveRoot = "$($MountConfig.DriveLetter.TrimEnd(':')):\"
-    if (-not (Test-Path $driveRoot)) {
-        return [PSCustomObject]@{ Success = $false; Folders = @(); Message = "Mounted drive $($MountConfig.DriveLetter) is not available." }
-    }
-
-    $parent = Normalize-GcsFolderPath $ParentPath
-    $parentLocalPath = if ([string]::IsNullOrWhiteSpace($parent)) {
-        $driveRoot
-    } else {
-        Join-Path $driveRoot ($parent.TrimEnd('/').Replace('/', '\'))
-    }
-
-    if (-not (Test-Path $parentLocalPath)) {
-        return [PSCustomObject]@{ Success = $false; Folders = @(); Message = "The selected parent folder is not visible in the mounted drive. Select its nearest visible parent folder and refresh again." }
-    }
-
-    $folders = @()
-    try {
-        foreach ($item in @(Get-ChildItem -LiteralPath $parentLocalPath -Directory -Force -ErrorAction Stop)) {
-            $childPath = if ([string]::IsNullOrWhiteSpace($parent)) { "$($item.Name)/" } else { "$parent$($item.Name)/" }
-            $folders += (Normalize-GcsFolderPath $childPath)
-        }
-    } catch {
-        return [PSCustomObject]@{ Success = $false; Folders = @(); Message = "Unable to read folders from the mounted drive.`n`n$_" }
-    }
-
-    return [PSCustomObject]@{ Success = $true; Folders = @($folders); Message = "" }
-}
-
-function Get-GcloudFoldersUnderPath($MountConfig, $ParentPath) {
-    $gCmd = Get-GcloudExe
-    if (-not $gCmd) { return [PSCustomObject]@{ Success = $false; Folders = @(); Message = "Google Cloud CLI was not found. Install gcloud to scan Google Console folders." } }
-
-    $bucketName = $MountConfig.BucketName
-    $parent = Normalize-GcsFolderPath $ParentPath
-    $url = "gs://$bucketName/$parent"
-
-    $res = Invoke-SilentProcess $gCmd "storage ls `"$url`""
-    if ($res.ExitCode -ne 0) { return [PSCustomObject]@{ Success = $false; Folders = @(); Message = $res.Error } }
-
-    $folders = @()
-    foreach ($line in ($res.Output -split "\r?\n")) {
-        $urlLine = $line.Trim()
-        if ([string]::IsNullOrWhiteSpace($urlLine) -or $urlLine -notmatch '/$' -or $urlLine -notlike "gs://$bucketName/*") { continue }
-        $folder = Normalize-GcsFolderPath $urlLine
-        if (-not [string]::IsNullOrWhiteSpace($folder) -and $folder -ne $parent) { $folders += $folder }
-    }
-
-    return [PSCustomObject]@{ Success = $true; Folders = @($folders | Sort-Object -Unique); Message = "" }
-}
-
-function Find-MissingConsoleFolders($MountConfig, $ParentPath) {
-    $console = Get-GcloudFoldersUnderPath $MountConfig $ParentPath
-    if (-not $console.Success) { return [PSCustomObject]@{ Success = $false; Missing = @(); Message = $console.Message } }
-
-    $mounted = Get-MountedDriveFoldersUnderPath $MountConfig $ParentPath
-    if (-not $mounted.Success) { return [PSCustomObject]@{ Success = $false; Missing = @(); Message = $mounted.Message } }
-
-    $mountedLookup = @{}
-    foreach ($folder in $mounted.Folders) { $mountedLookup[$folder] = $true }
-
-    $missing = @()
-    foreach ($folder in $console.Folders) {
-        if (-not $mountedLookup.ContainsKey($folder)) { $missing += $folder }
-    }
-
-    return [PSCustomObject]@{ Success = $true; Missing = @($missing | Sort-Object -Unique); Message = "" }
-}
-
-function Show-RefreshFolderSelectionDialog($MissingFolders) {
-    $dialog = New-Object System.Windows.Window
-    $dialog.Title = "Refresh Folder"
-    $dialog.Width = 760
-    $dialog.Height = 580
-    $dialog.MinWidth = 620
-    $dialog.MinHeight = 460
-    $dialog.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterOwner
-    $dialog.ResizeMode = [System.Windows.ResizeMode]::CanResize
-    $dialog.Background = "#FFFFFF"
-    $dialog.FontFamily = "Segoe UI"
-    try { if ($window) { $dialog.Owner = $window } } catch { }
-
-    $root = New-Object System.Windows.Controls.DockPanel
-    $root.Margin = New-Object System.Windows.Thickness 18
-    $dialog.Content = $root
-
-    $buttonPanel = New-Object System.Windows.Controls.StackPanel
-    $buttonPanel.Orientation = [System.Windows.Controls.Orientation]::Horizontal
-    $buttonPanel.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right
-    $buttonPanel.Margin = New-Object System.Windows.Thickness 0,14,0,0
-    [System.Windows.Controls.DockPanel]::SetDock($buttonPanel, [System.Windows.Controls.Dock]::Bottom)
-    $root.Children.Add($buttonPanel) | Out-Null
-
-    $contentPanel = New-Object System.Windows.Controls.StackPanel
-    $root.Children.Add($contentPanel) | Out-Null
-
-    $header = New-Object System.Windows.Controls.TextBlock
-    $header.Text = "Refresh Folder found $($MissingFolders.Count) folder(s) that Google Cloud Console shows but this mounted drive cannot currently list."
-    $header.FontSize = 15
-    $header.FontWeight = [System.Windows.FontWeights]::Bold
-    $header.TextWrapping = [System.Windows.TextWrapping]::Wrap
-    $header.Margin = New-Object System.Windows.Thickness 0,0,0,10
-    $contentPanel.Children.Add($header) | Out-Null
-
-    $explanation = New-Object System.Windows.Controls.TextBlock
-    $explanation.Text = "Why this happens:`nEmpty folders created in Google Cloud Console can exist only as Google Cloud folder records, without any files or standard folder markers inside them. The mounted drive uses rclone, which needs either a real file under the folder or a zero-byte folder marker to display it.`n`nSelect the folders to refresh. Refresh Folder will create zero-byte compatibility markers for the selected folders. These markers represent folders by using the folder path ending in `"/`", not .placeholder files, and they do not change existing files."
-    $explanation.TextWrapping = [System.Windows.TextWrapping]::Wrap
-    $explanation.Foreground = "#374151"
-    $explanation.Margin = New-Object System.Windows.Thickness 0,0,0,12
-    $contentPanel.Children.Add($explanation) | Out-Null
-
-    $listLabel = New-Object System.Windows.Controls.TextBlock
-    $listLabel.Text = "Folders to refresh:"
-    $listLabel.FontWeight = [System.Windows.FontWeights]::SemiBold
-    $listLabel.Margin = New-Object System.Windows.Thickness 0,0,0,6
-    $contentPanel.Children.Add($listLabel) | Out-Null
-
-    $scroll = New-Object System.Windows.Controls.ScrollViewer
-    $scroll.VerticalScrollBarVisibility = [System.Windows.Controls.ScrollBarVisibility]::Auto
-    $scroll.HorizontalScrollBarVisibility = [System.Windows.Controls.ScrollBarVisibility]::Auto
-    $scroll.Height = 240
-
-    $listPanel = New-Object System.Windows.Controls.StackPanel
-    $scroll.Content = $listPanel
-
-    $listBorder = New-Object System.Windows.Controls.Border
-    $listBorder.BorderBrush = "#D1D5DB"
-    $listBorder.BorderThickness = New-Object System.Windows.Thickness 1
-    $listBorder.Padding = New-Object System.Windows.Thickness 8
-    $listBorder.Child = $scroll
-    $contentPanel.Children.Add($listBorder) | Out-Null
-
-    $checks = New-Object System.Collections.ArrayList
-    foreach ($folder in $MissingFolders) {
-        $check = New-Object System.Windows.Controls.CheckBox
-        $check.Content = $folder
-        $check.IsChecked = $true
-        $check.Margin = New-Object System.Windows.Thickness 0,2,0,6
-        $check.Foreground = "#111827"
-        $listPanel.Children.Add($check) | Out-Null
-        $checks.Add($check) | Out-Null
-    }
-
-    $note = New-Object System.Windows.Controls.TextBlock
-    $note.Text = "This will modify the bucket by adding small zero-byte folder marker records for selected folders, then refresh the mounted drive cache."
-    $note.TextWrapping = [System.Windows.TextWrapping]::Wrap
-    $note.Foreground = "#6B7280"
-    $note.Margin = New-Object System.Windows.Thickness 0,10,0,0
-    $contentPanel.Children.Add($note) | Out-Null
-
-    $result = @{ Confirmed = $false; Selected = @() }
-
-    $selectAll = New-Object System.Windows.Controls.Button
-    $selectAll.Content = "Select All"
-    $selectAll.Width = 90
-    $selectAll.Height = 30
-    $selectAll.Margin = New-Object System.Windows.Thickness 0,0,8,0
-    $selectAll.Add_Click({ foreach ($check in $checks) { $check.IsChecked = $true } })
-    $buttonPanel.Children.Add($selectAll) | Out-Null
-
-    $clearAll = New-Object System.Windows.Controls.Button
-    $clearAll.Content = "Clear"
-    $clearAll.Width = 80
-    $clearAll.Height = 30
-    $clearAll.Margin = New-Object System.Windows.Thickness 0,0,16,0
-    $clearAll.Add_Click({ foreach ($check in $checks) { $check.IsChecked = $false } })
-    $buttonPanel.Children.Add($clearAll) | Out-Null
-
-    $cancel = New-Object System.Windows.Controls.Button
-    $cancel.Content = "Cancel"
-    $cancel.Width = 90
-    $cancel.Height = 30
-    $cancel.Margin = New-Object System.Windows.Thickness 0,0,8,0
-    $cancel.Add_Click({ $dialog.DialogResult = $false; $dialog.Close() })
-    $buttonPanel.Children.Add($cancel) | Out-Null
-
-    $create = New-Object System.Windows.Controls.Button
-    $create.Content = "Refresh Selected"
-    $create.Width = 130
-    $create.Height = 30
-    $create.Add_Click({
-        $selected = @()
-        foreach ($check in $checks) {
-            if ($check.IsChecked -eq $true) { $selected += [string]$check.Content }
-        }
-        if ($selected.Count -eq 0) {
-            [System.Windows.MessageBox]::Show("Select at least one folder to refresh.", "Refresh Folder", 0, 48) | Out-Null
-            return
-        }
-        $result.Confirmed = $true
-        $result.Selected = @($selected)
-        $dialog.DialogResult = $true
-        $dialog.Close()
-    })
-    $buttonPanel.Children.Add($create) | Out-Null
-
-    $dialog.ShowDialog() | Out-Null
-    return [PSCustomObject]@{ Confirmed = [bool]$result.Confirmed; Selected = @($result.Selected) }
-}
-
 function Stop-MountJob($DriveLetter) {
     if ([string]::IsNullOrWhiteSpace($DriveLetter)) { return }
+    $driveKey = $DriveLetter.Trim().ToUpperInvariant()
+    if ($global:PendingWatcherTimers.ContainsKey($driveKey)) {
+        try { $global:PendingWatcherTimers[$driveKey].Stop() } catch { }
+        $global:PendingWatcherTimers.Remove($driveKey)
+    }
+
     Stop-ConsoleFolderDeleteWatcher $DriveLetter
 
     $pidToKill = Get-MountPID $DriveLetter
-    if ($pidToKill) { Stop-Process -Id $pidToKill -Force -ErrorAction SilentlyContinue }
-    
-    Invoke-SilentProcess "cmd.exe" "/c net use $DriveLetter /delete /y" | Out-Null
-    Invoke-SilentProcess "cmd.exe" "/c subst $DriveLetter /d" | Out-Null
-    Start-Sleep -Seconds 1
-}
+    $driveRoot = "$($DriveLetter.TrimEnd(':')):\"
+    $driveExists = Test-Path $driveRoot
 
-function Refresh-MountDirectoryCache($MountConfig) {
-    if (-not $MountConfig -or [string]::IsNullOrWhiteSpace($MountConfig.DriveLetter)) { return $false }
-    if (-not (Get-MountPID $MountConfig.DriveLetter)) { return $false }
-
-    $rCmd = Get-RcloneExe
-    if (-not $rCmd) { return $false }
-
-    $rcAddr = "127.0.0.1:$(Get-RcloneRcPort $MountConfig.DriveLetter)"
-    $forgetRes = Invoke-SilentProcess $rCmd "--rc-addr $rcAddr rc vfs/forget"
-    if ($forgetRes.ExitCode -ne 0) { return $false }
-
-    $refreshRes = Invoke-SilentProcess $rCmd "--rc-addr $rcAddr rc vfs/refresh recursive=true _async=true"
-    return ($refreshRes.ExitCode -eq 0)
-}
-
-function Repair-GcsFolderMarkers($MountConfig, $FolderPath) {
-    if (-not $MountConfig) { return [PSCustomObject]@{ Success = $false; Message = "No mount selected."; Count = 0 } }
-
-    $rCmd = Get-RcloneExe
-    if (-not $rCmd) { return [PSCustomObject]@{ Success = $false; Message = "Rclone not found."; Count = 0 } }
-
-    $gCmd = Get-GcloudExe
-    if (-not $gCmd) { return [PSCustomObject]@{ Success = $false; Message = "Google Cloud CLI was not found. Install gcloud or create the folder through the mounted drive."; Count = 0 } }
-
-    $rootPath = Normalize-GcsFolderPath $FolderPath
-    if ([string]::IsNullOrWhiteSpace($rootPath)) {
-        return [PSCustomObject]@{ Success = $false; Message = "Enter a folder path relative to the bucket, such as Survey.Acoustics/Projects & Analysis/Anaconda3."; Count = 0 }
-    }
-
-    $projFlag = if ([string]::IsNullOrWhiteSpace($MountConfig.ProjectId)) { "" } else { "--gcs-project-number `"$($MountConfig.ProjectId)`"" }
-    $bucketName = $MountConfig.BucketName
-    $queue = New-Object System.Collections.Queue
-    $seen = @{}
-    $created = 0
-    $maxFolders = 500
-
-    $queue.Enqueue($rootPath)
-    while ($queue.Count -gt 0 -and $seen.Count -lt $maxFolders) {
-        $relativePath = [string]$queue.Dequeue()
-        if ($seen.ContainsKey($relativePath)) { continue }
-        $seen[$relativePath] = $true
-
-        $gcsCompatArgs = Get-GcsCompatibilityArgs
-        $mkdirRes = Invoke-SilentProcess $rCmd "mkdir `"gcs_base:$bucketName/$relativePath`" $gcsCompatArgs $projFlag"
-        if ($mkdirRes.ExitCode -ne 0) {
-            return [PSCustomObject]@{ Success = $false; Message = "Failed to create marker for '$relativePath'.`n`n$($mkdirRes.Error)"; Count = $created }
-        }
-        $created++
-
-        $listRes = Invoke-SilentProcess $gCmd "storage ls `"gs://$bucketName/$relativePath`""
-        if ($listRes.ExitCode -ne 0) { continue }
-
-        $childUrls = $listRes.Output -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '/$' -and $_ -like "gs://$bucketName/*" }
-        foreach ($url in $childUrls) {
-            $childPath = Normalize-GcsFolderPath $url
-            if (-not [string]::IsNullOrWhiteSpace($childPath) -and -not $seen.ContainsKey($childPath)) {
-                $queue.Enqueue($childPath)
-            }
+    if ($pidToKill) {
+        # Ask rclone to quit gracefully first so WinFsp unmounts cleanly without leaving a ghost drive
+        try {
+            $rcPort = Get-RcloneRcPort $DriveLetter
+            Invoke-RestMethod -Uri "http://127.0.0.1:$rcPort/core/quit" -Method Post -TimeoutSec 2 -ErrorAction SilentlyContinue | Out-Null
+            Start-Sleep -Milliseconds 500
+        } catch { }
+        if (Get-Process -Id $pidToKill -ErrorAction SilentlyContinue) {
+            Stop-Process -Id $pidToKill -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 300
         }
     }
 
-    if ($seen.Count -ge $maxFolders) {
-        return [PSCustomObject]@{ Success = $true; Message = "Created markers for the first $created folders. Run repair again on deeper folders if needed."; Count = $created }
+    # Always clean up any stale network/subst mapping if the drive existed or a process was stopped
+    if ($pidToKill -or $driveExists) {
+        Invoke-SilentProcess "cmd.exe" "/c net use $DriveLetter /delete /y" | Out-Null
+        Invoke-SilentProcess "cmd.exe" "/c subst $DriveLetter /d" | Out-Null
     }
-
-    return [PSCustomObject]@{ Success = $true; Message = "Created rclone-visible markers for $created folder(s)."; Count = $created }
 }
 
 function Start-MountJob($MountConfig) {
@@ -1338,7 +953,7 @@ function Start-MountJob($MountConfig) {
 
     Stop-MountJob $MountConfig.DriveLetter
 
-    Ensure-ConfigDefaults $global:appConfig | Out-Null
+    Set-ConfigDefaults $global:appConfig | Out-Null
 
     $cDir = Get-GlobalConfigValue "CacheDir"
     $cSize = Convert-ToPositiveIntegerText (Get-GlobalConfigValue "CacheMaxSize") "20" 1 1048576
@@ -1347,23 +962,72 @@ function Start-MountJob($MountConfig) {
     $checkerCount = Convert-ToPositiveIntegerText (Get-GlobalConfigValue "CheckerCount") "16" 1 256
     $bufferSizeMb = Convert-ToPositiveIntegerText (Get-GlobalConfigValue "BufferSizeMb") "64" 1 4096
     $readAheadMb = Convert-ToPositiveIntegerText (Get-GlobalConfigValue "ReadAheadMb") "256" 0 65536
-    $multiThreadStreams = Convert-ToPositiveIntegerText (Get-GlobalConfigValue "MultiThreadStreams") "4" 1 64
+    $multiThreadStreams = Convert-ToPositiveIntegerText (Get-GlobalConfigValue "MultiThreadStreams") "8" 1 12
     $chunkSizeMb = Convert-ToPositiveIntegerText (Get-GlobalConfigValue "ChunkSizeMb") "64" 1 4096
+    $dirCacheTimeMin = Convert-ToPositiveIntegerText (Get-GlobalConfigValue "DirCacheTimeMin") "5" 0 10080
+    $attrTimeoutSec = Convert-ToPositiveIntegerText (Get-GlobalConfigValue "AttrTimeoutSec") "10" 0 3600
+    $fastFingerprint = (Convert-ToBoolText (Get-GlobalConfigValue "FastFingerprint") "True") -eq "True"
+    $noChecksum = (Convert-ToBoolText (Get-GlobalConfigValue "NoChecksum") "False") -eq "True"
+    $noModtime = (Convert-ToBoolText (Get-GlobalConfigValue "NoModtime") "False") -eq "True"
+    $networkMode = (Convert-ToBoolText (Get-GlobalConfigValue "NetworkMode") "False") -eq "True"
 
-    # GCS has no native folder objects or change polling, so preserve directory markers
-    # and keep the VFS directory cache short enough for Explorer refreshes to see changes.
+    $useHttp11 = $false
+    if ($null -ne $MountConfig.PSObject.Properties['DisableHttp2']) {
+        $useHttp11 = [bool]$MountConfig.DisableHttp2
+    } else {
+        $useHttp11 = ((Convert-ToBoolText (Get-GlobalConfigValue "DisableHttp2") "False") -eq "True")
+    }
+    $httpArgs = if ($useHttp11) { "--disable-http2" } else { "" }
+    $networkArgs = if ($networkMode) { "--network-mode" } else { "" }
+
+    # GCS has no native folder objects or change polling, so preserve directory markers.
+    # Directory cache time controls how long listings are cached before re-reading from GCS.
+    # A value of 0 minutes falls back to a short 15s window so Explorer still sees changes quickly.
     $rcPort = Get-RcloneRcPort $MountConfig.DriveLetter
-    $cacheArgs = "--vfs-cache-mode full --cache-dir `"$cDir`" --vfs-cache-max-size $($cSize)G --vfs-cache-max-age $($cAge)h --dir-cache-time 15s --poll-interval 0 --buffer-size $($bufferSizeMb)M --vfs-read-ahead $($readAheadMb)M --vfs-read-chunk-size $($chunkSizeMb)M --vfs-read-chunk-streams $multiThreadStreams"
+    $dirCacheTimeFlag = if ([int]$dirCacheTimeMin -le 0) { "15s" } else { "$($dirCacheTimeMin)m" }
+    $readTuningArgs = "--attr-timeout $($attrTimeoutSec)s"
+    if ($fastFingerprint) { $readTuningArgs += " --vfs-fast-fingerprint" }
+    if ($noChecksum) { $readTuningArgs += " --no-checksum" }
+    if ($noModtime) { $readTuningArgs += " --no-modtime" }
+    $cacheArgs = "--vfs-cache-mode full --cache-dir `"$cDir`" --vfs-cache-max-size $($cSize)G --vfs-cache-max-age $($cAge)h --dir-cache-time $dirCacheTimeFlag --poll-interval 0 $readTuningArgs --buffer-size $($bufferSizeMb)M --vfs-read-ahead $($readAheadMb)M --vfs-read-chunk-size $($chunkSizeMb)M --vfs-read-chunk-streams $multiThreadStreams --async-read"
     $performanceArgs = "--transfers $transferCount --checkers $checkerCount --multi-thread-streams $multiThreadStreams --multi-thread-cutoff 64M --multi-thread-chunk-size $($chunkSizeMb)M"
     $rcArgs = "--rc --rc-addr 127.0.0.1:$rcPort --rc-no-auth"
     $gcsArgs = Get-GcsCompatibilityArgs
     $mountLogPath = Get-MountLogPath $MountConfig.DriveLetter
-    $mountArgs = "mount `"gcs_base:$($MountConfig.BucketName)`" $($MountConfig.DriveLetter) --volname `"$($MountConfig.BucketName)`" $cacheArgs $performanceArgs $gcsArgs $rcArgs --links --log-level INFO --log-file `"$mountLogPath`" $projFlag"
-    
-    if ($AutoMount) {
-        Start-Process -FilePath $rCmd -ArgumentList $mountArgs -WindowStyle Hidden
-    } else {
-        Start-Process -FilePath "cmd.exe" -ArgumentList "/c title GCS: $($MountConfig.BucketName) && `"$rCmd`" $mountArgs" -WindowStyle Hidden
+    $mountArgs = "mount `"gcs_base:$($MountConfig.BucketName)`" $($MountConfig.DriveLetter) --volname `"$($MountConfig.BucketName)`" $networkArgs $cacheArgs $performanceArgs $httpArgs $gcsArgs $rcArgs --links --log-level INFO --log-file `"$mountLogPath`" $projFlag"
+
+    Add-Content -Path $global:logPath -Value "$(Get-Date -Format 'yyyy/MM/dd HH:mm:ss') INFO  : Launching mount $($MountConfig.DriveLetter) -> `"$rCmd`" $mountArgs" -ErrorAction SilentlyContinue
+
+    $mountProc = $null
+    try {
+        $mountProc = Start-Process -FilePath $rCmd -ArgumentList $mountArgs -WindowStyle Hidden -PassThru -ErrorAction Stop
+    } catch {
+        if (-not $AutoMount) {
+            [System.Windows.MessageBox]::Show("Failed to start rclone.exe:`n`n$($_.Exception.Message)", "Mount Launch Error", 0, 16)
+        }
+        return $false
+    }
+
+    # Brief check so fast failures (e.g. WinFsp missing / invalid flag) surface immediately with log details
+    for ($w = 0; $w -lt 8; $w++) {
+        Start-Sleep -Milliseconds 150
+        if ($mountProc.HasExited) { break }
+        if (Test-Path "$($MountConfig.DriveLetter.TrimEnd(':')):\") { break }
+    }
+
+    if ($mountProc.HasExited) {
+        $logTail = ""
+        if (Test-Path $mountLogPath) {
+            $logTail = (Get-Content -Path $mountLogPath -Tail 15 -ErrorAction SilentlyContinue) -join "`n"
+        }
+        if ([string]::IsNullOrWhiteSpace($logTail)) {
+            $logTail = "No log written to $mountLogPath. Check that WinFsp is installed and your cache directory is writable."
+        }
+        Add-Content -Path $global:logPath -Value "$(Get-Date -Format 'yyyy/MM/dd HH:mm:ss') ERROR : Mount $($MountConfig.DriveLetter) exited early (code $($mountProc.ExitCode)): $logTail" -ErrorAction SilentlyContinue
+        if (-not $AutoMount) {
+            [System.Windows.MessageBox]::Show("Mount failed for $($MountConfig.DriveLetter) (exit code $($mountProc.ExitCode)).`n`nDetails:`n$logTail", "Mount Failed", 0, 16)
+        }
+        return $false
     }
 
     Start-ConsoleFolderDeleteWatcher $MountConfig
@@ -1373,23 +1037,48 @@ function Start-MountJob($MountConfig) {
 # --- 5. Main GUI Definition ---
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        Title="GCS Bucket Mounting Tool v2.0" Width="750" MinWidth="750" SizeToContent="Height" MinHeight="450" Background="#F3F4F6" WindowStartupLocation="CenterScreen" FontFamily="Segoe UI" ResizeMode="CanMinimize">
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="GCS Bucket Mounting Tool v2.3.4" Width="820" MinWidth="820" SizeToContent="Height" MinHeight="500" Background="#F1F5F9" WindowStartupLocation="CenterScreen" FontFamily="Segoe UI" ResizeMode="CanMinimize">
     <Window.Resources>
-        <Style TargetType="Label"><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#374151"/><Setter Property="Margin" Value="0,8,0,2"/><Setter Property="FontSize" Value="13"/></Style>
-        <Style TargetType="TextBox"><Setter Property="Padding" Value="6,4"/><Setter Property="BorderBrush" Value="#D1D5DB"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Background" Value="White"/><Setter Property="Height" Value="28"/><Setter Property="FontSize" Value="13"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
+        <Style TargetType="Label"><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#334155"/><Setter Property="Margin" Value="0,8,0,2"/><Setter Property="FontSize" Value="12.5"/><Setter Property="Padding" Value="0,2"/></Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Padding" Value="8,4"/><Setter Property="BorderBrush" Value="#CBD5E1"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Background" Value="White"/><Setter Property="Height" Value="32"/><Setter Property="FontSize" Value="13"/><Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6">
+                            <ScrollViewer x:Name="PART_ContentHost" Margin="2,0"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style TargetType="Button">
-            <Setter Property="Foreground" Value="White"/><Setter Property="BorderThickness" Value="0"/><Setter Property="FontSize" Value="13"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Border Background="{TemplateBinding Background}" CornerRadius="4"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border></ControlTemplate></Setter.Value></Setter>
+            <Setter Property="Foreground" Value="White"/><Setter Property="BorderThickness" Value="0"/><Setter Property="FontSize" Value="13"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Opacity" Value="0.88"/></Trigger>
+                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="bd" Property="Opacity" Value="0.76"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="bd" Property="Opacity" Value="0.42"/><Setter Property="Cursor" Value="Arrow"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
     </Window.Resources>
     
     <Grid>
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="230"/>
+            <ColumnDefinition Width="265"/>
             <ColumnDefinition Width="*"/>
         </Grid.ColumnDefinitions>
 
-        <Border Grid.Column="0" Background="#1F2937" Padding="10">
+        <Border Grid.Column="0" Background="#0F172A" Padding="14">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
@@ -1397,77 +1086,109 @@ function Start-MountJob($MountConfig) {
                     <RowDefinition Height="*"/>
                     <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
-                <TextBlock Text="Configured Drives" Foreground="White" FontWeight="Bold" FontSize="15" Margin="0,0,0,2" Grid.Row="0"/>
-                <TextBlock Text="(Double-click to edit)" Foreground="#9CA3AF" FontSize="11" Margin="0,0,0,10" Grid.Row="1"/>
-                <ListBox Name="lstMounts" Grid.Row="2" Background="Transparent" BorderThickness="0" Foreground="White" FontSize="14" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <TextBlock Text="Configured Drives" Foreground="#F8FAFC" FontWeight="Bold" FontSize="16" Margin="0,2,0,2" Grid.Row="0"/>
+                <TextBlock Text="Select to control · Double-click to edit" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,12" Grid.Row="1"/>
+                <ListBox Name="lstMounts" Grid.Row="2" Background="Transparent" BorderThickness="0" Foreground="White" FontSize="13.5" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemContainerStyle>
+                        <Style TargetType="ListBoxItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                            <Setter Property="Padding" Value="0"/>
+                            <Setter Property="Margin" Value="0,0,0,6"/>
+                            <Setter Property="Background" Value="Transparent"/>
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="ListBoxItem">
+                                        <Border x:Name="card" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="8" Padding="10,8" Cursor="Hand">
+                                            <ContentPresenter/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="card" Property="Background" Value="#273549"/></Trigger>
+                                            <Trigger Property="IsSelected" Value="True"><Setter TargetName="card" Property="Background" Value="#1E3A5F"/><Setter TargetName="card" Property="BorderBrush" Value="#3B82F6"/></Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </ListBox.ItemContainerStyle>
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <Border Padding="5" BorderBrush="#374151" BorderThickness="0,0,0,1" Width="200" Cursor="Hand" Background="Transparent">
-                                <StackPanel>
-                                    <TextBlock Text="{Binding DisplayName}" FontWeight="Bold"/>
-                                    <TextBlock Text="{Binding Status}" FontSize="11" Foreground="#9CA3AF"/>
+                            <Grid>
+                                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                                <TextBlock Grid.Row="0" Text="{Binding DisplayName}" FontWeight="SemiBold" Foreground="#F8FAFC" TextTrimming="CharacterEllipsis"/>
+                                <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,5,0,0">
+                                    <Border Background="{Binding StatusBg}" CornerRadius="10" Padding="8,2" Margin="0,0,6,0">
+                                        <TextBlock Text="{Binding Status}" FontSize="10.5" FontWeight="Bold" Foreground="{Binding StatusFg}"/>
+                                    </Border>
+                                    <TextBlock Text="{Binding MetaTag}" FontSize="10.5" Foreground="#94A3B8" VerticalAlignment="Center"/>
                                 </StackPanel>
-                            </Border>
+                            </Grid>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
                 </ListBox>
-                <StackPanel Grid.Row="3" Margin="0,15,0,0">
-                    <Button Name="btnConnect" Content="Connect Drive" Height="35" Background="#10B981" Margin="0,0,0,10" IsEnabled="False"/>
-                    <Button Name="btnDisconnect" Content="Disconnect Drive" Height="35" Background="#F59E0B" Margin="0,0,0,10" IsEnabled="False"/>
-                    <Button Name="btnGlobalSet" Content="Settings" Height="30" Background="#4B5563"/>
+                <StackPanel Grid.Row="3" Margin="0,12,0,0">
+                    <Button Name="btnOpenDrive" Content="Open in Explorer" Height="34" Background="#3B82F6" Margin="0,0,0,8" IsEnabled="False"/>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <Button Name="btnConnect" Grid.Column="0" Content="Connect" Height="34" Background="#10B981" IsEnabled="False"/>
+                        <Button Name="btnDisconnect" Grid.Column="2" Content="Disconnect" Height="34" Background="#F59E0B" IsEnabled="False"/>
+                    </Grid>
+                    <Button Name="btnGlobalSet" Content="Global Settings" Height="32" Background="#475569"/>
                 </StackPanel>
             </Grid>
         </Border>
 
-        <Border Grid.Column="1" Padding="25" Background="#FFFFFF">
+        <Border Grid.Column="1" Padding="24" Background="#F1F5F9">
             <StackPanel Name="pnlEditor" IsEnabled="True">
-                <Grid>
+                <Grid Margin="0,0,0,14">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBlock Name="txtEditorTitle" Text="Connection Settings" FontSize="20" FontWeight="Bold" Foreground="#111827"/>
-                    <Button Name="btnResetForm" Grid.Column="1" Content="New" Background="#6B7280" Width="80" Height="30" Margin="0,0,10,0"/>
-                    <Button Name="btnDelete" Grid.Column="2" Content="Delete" Background="#EF4444" Width="80" Height="30" IsEnabled="False"/>
+                    <TextBlock Name="txtEditorTitle" Text="Connection Settings" FontSize="20" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
+                    <Button Name="btnResetForm" Grid.Column="1" Content="New Drive" Background="#64748B" Width="90" Height="32" Margin="0,0,8,0"/>
+                    <Button Name="btnDelete" Grid.Column="2" Content="Delete" Background="#EF4444" Width="80" Height="32" IsEnabled="False"/>
                 </Grid>
-                
-                <Separator Margin="0,10,0,15"/>
 
-                <Border Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="4" Padding="15" Margin="0,0,0,15">
+                <Border Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,14">
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
-                        <Button Name="btnSignIn" Grid.Column="0" Content="Sign In to Google Cloud" Background="#3B82F6" Width="170" Height="32"/>
-                        <TextBlock Name="txtAuthStatus" Grid.Column="1" Text="[LOCKED] Form locked. Please sign in first." Foreground="#EF4444" FontWeight="SemiBold" VerticalAlignment="Center" Margin="15,0,0,0" TextWrapping="Wrap"/>
+                        <Button Name="btnSignIn" Grid.Column="0" Content="Sign In to Google Cloud" Background="#3B82F6" Width="175" Height="34"/>
+                        <TextBlock Name="txtAuthStatus" Grid.Column="1" Text="[LOCKED] Form locked. Please sign in first." Foreground="#EF4444" FontWeight="SemiBold" VerticalAlignment="Center" Margin="14,0,0,0" TextWrapping="Wrap"/>
                     </Grid>
                 </Border>
 
-                <StackPanel Name="pnlMountDetails" IsEnabled="False">
-                    <Label Content="Project ID (Optional)"/>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="120"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBox Name="txtProject" Grid.Column="0" ToolTip="Required if you want to Fetch a list of buckets. Optional if manually typing bucket name." />
-                        <Button Name="btnFetchBuckets" Grid.Column="1" Content="Fetch Buckets" Height="28" Background="#3B82F6" Margin="10,0,0,0"/>
-                    </Grid>
+                <Border Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="18">
+                    <StackPanel Name="pnlMountDetails" IsEnabled="False">
+                        <Label Content="Project ID (Optional)" Margin="0,0,0,2"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="125"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox Name="txtProject" Grid.Column="0" ToolTip="Required if you want to Fetch a list of buckets. Optional if manually typing bucket name." />
+                            <Button Name="btnFetchBuckets" Grid.Column="1" Content="Fetch Buckets" Height="32" Background="#3B82F6" Margin="10,0,0,0"/>
+                        </Grid>
 
-                    <Grid Margin="0,10,0,0">
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="1*"/></Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
-                            <Label Content="Bucket Name (Required)"/>
-                            <ComboBox Name="cmbBucket" Height="28" FontSize="13" VerticalContentAlignment="Center" IsEditable="True"/>
+                        <Grid Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="1*"/></Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <Label Content="Bucket Name (Required)"/>
+                                <ComboBox Name="cmbBucket" Height="32" FontSize="13" VerticalContentAlignment="Center" IsEditable="True"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <Label Content="Drive Letter"/>
+                                <ComboBox Name="cmbDrive" Height="32" FontSize="13" VerticalContentAlignment="Center"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <StackPanel Margin="0,16,0,16">
+                            <CheckBox Name="chkAutoMount" Content="Auto-mount this drive at Windows login" FontSize="13" Foreground="#334155" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                            <CheckBox Name="chkMountHttp11" Content="Force HTTP/1.1 (Disable HTTP/2) for this drive" FontSize="13" Foreground="#334155" FontWeight="SemiBold" ToolTip="Forces Rclone to use HTTP/1.1 instead of HTTP/2 for this mount. Useful behind certain corporate proxies or high-latency/lossy links."/>
                         </StackPanel>
-                        <StackPanel Grid.Column="2">
-                            <Label Content="Drive Letter"/>
-                            <ComboBox Name="cmbDrive" Height="28" FontSize="13" VerticalContentAlignment="Center"/>
-                        </StackPanel>
-                    </Grid>
 
-                    <CheckBox Name="chkAutoMount" Content="Auto-mount this drive at Windows login" FontSize="13" Foreground="#374151" FontWeight="SemiBold" Margin="0,20,0,20"/>
-
-                    <Button Name="btnSaveMount" Content="Save and Mount" Height="40" Background="#10B981" Margin="0,10,0,0"/>
-                </StackPanel>
+                        <Button Name="btnSaveMount" Content="Save and Mount" Height="40" Background="#10B981" Margin="0,4,0,0"/>
+                    </StackPanel>
+                </Border>
             </StackPanel>
         </Border>
     </Grid>
@@ -1476,83 +1197,139 @@ function Start-MountJob($MountConfig) {
 
 # --- 6. Global Settings XAML ---
 [string]$globalSetXamlString = @"
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="Settings" Width="600" SizeToContent="Height" MinHeight="350" Background="#F9FAFB" WindowStartupLocation="CenterOwner" FontFamily="Segoe UI" ResizeMode="NoResize">
-    <Border Padding="20"><StackPanel>
-        
-        <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#6B7280" FontWeight="Bold" Margin="0,0,0,15">
-            Note: Rclone and WinFSP folder paths are optional if you already have them configured in your system environment PATH. Hover over Cache settings for details.
-        </TextBlock>
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Global Settings" Width="620" SizeToContent="Height" MaxHeight="700" MinHeight="380" Background="#F1F5F9" WindowStartupLocation="CenterOwner" FontFamily="Segoe UI" ResizeMode="CanMinimize">
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="BorderThickness" Value="0"/><Setter Property="FontSize" Value="12.5"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Opacity" Value="0.88"/></Trigger>
+                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="bd" Property="Opacity" Value="0.76"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <Border Padding="20"><StackPanel>
 
-        <Label Content="Rclone Folder Path" />
-        <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="80"/></Grid.ColumnDefinitions>
-            <TextBox Name="txtRc" Grid.Column="0" Height="28" />
-            <Button Name="btnBrowseRc" Grid.Column="1" Content="Browse" Margin="5,0,0,0" Height="28" Background="#D1D5DB" Foreground="#111827"/>
-        </Grid>
-        
-        <Label Content="WinFSP Bin Path" Margin="0,10,0,2" />
-        <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="80"/></Grid.ColumnDefinitions>
-            <TextBox Name="txtWf" Grid.Column="0" Height="28" />
-            <Button Name="btnBrowseWf" Grid.Column="1" Content="Browse" Margin="5,0,0,0" Height="28" Background="#D1D5DB" Foreground="#111827"/>
-        </Grid>
-        
-        <Separator Margin="0,20,0,10" Background="#D1D5DB"/>
-        <TextBlock Text="Global Cache Settings" FontWeight="Bold" FontSize="15" Foreground="#111827" Margin="0,0,0,5"/>
-        
-        <Label Content="Cache Directory" ToolTip="The local folder where files are temporarily stored during transfers. A drive with plenty of free space is recommended." />
-        <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="70"/></Grid.ColumnDefinitions>
-            <TextBox Name="txtCacheDir" Grid.Column="0" Height="28" ToolTip="The local folder where files are temporarily stored during transfers. A drive with plenty of free space is recommended." />
-            <Button Name="btnBrowseCache" Grid.Column="1" Content="Browse" Margin="5,0,0,0" Height="28" Background="#D1D5DB" Foreground="#111827"/>
-        </Grid>
+            <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#64748B" FontWeight="SemiBold" Margin="0,0,0,12">
+                Note: Rclone and WinFSP folder paths are optional if already configured in your system PATH. Hover over settings for details.
+            </TextBlock>
 
-        <Grid Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="15"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-            <StackPanel Grid.Column="0">
-                <Label Content="Max Cache Storage Size (GB)" ToolTip="The maximum amount of local disk space Rclone will use for caching files. When this limit is reached, older cached files are deleted to make room." />
-                <TextBox Name="txtCacheSize" Height="28" ToolTip="The maximum amount of local disk space Rclone will use for caching files. When this limit is reached, older cached files are deleted to make room." />
-            </StackPanel>
-            <StackPanel Grid.Column="2">
-                <Label Content="Cache TTL (Hours)" ToolTip="Time To Live. How long (in hours) an inactive file stays in the local cache before being deleted. Higher = faster reopening. Lower = saves disk space." />
-                <TextBox Name="txtCacheAge" Height="28" ToolTip="Time To Live. How long (in hours) an inactive file stays in the local cache before being deleted. Higher = faster reopening. Lower = saves disk space." />
-            </StackPanel>
-        </Grid>
+            <Border Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="Executable Paths" FontWeight="Bold" FontSize="14.5" Foreground="#0F172A" Margin="0,0,0,8"/>
+                    <Label Content="Rclone Folder Path" Padding="0,2"/>
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="80"/></Grid.ColumnDefinitions>
+                        <TextBox Name="txtRc" Grid.Column="0" Height="30" VerticalContentAlignment="Center" Padding="6,2" />
+                        <Button Name="btnBrowseRc" Grid.Column="1" Content="Browse" Margin="6,0,0,0" Height="30" Background="#E2E8F0" Foreground="#0F172A"/>
+                    </Grid>
+                    <Label Content="WinFSP Bin Path" Margin="0,10,0,2" Padding="0,2"/>
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="80"/></Grid.ColumnDefinitions>
+                        <TextBox Name="txtWf" Grid.Column="0" Height="30" VerticalContentAlignment="Center" Padding="6,2" />
+                        <Button Name="btnBrowseWf" Grid.Column="1" Content="Browse" Margin="6,0,0,0" Height="30" Background="#E2E8F0" Foreground="#0F172A"/>
+                    </Grid>
+                </StackPanel>
+            </Border>
 
-        <Separator Margin="0,20,0,10" Background="#D1D5DB"/>
-        <TextBlock Text="Transfer Performance" FontWeight="Bold" FontSize="15" Foreground="#111827" Margin="0,0,0,5"/>
+            <Border Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="Global Cache Settings" FontWeight="Bold" FontSize="14.5" Foreground="#0F172A" Margin="0,0,0,8"/>
+                    <Label Content="Cache Directory" Padding="0,2" ToolTip="The local folder where files are temporarily stored during transfers. An SSD with plenty of free space is recommended." />
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="80"/></Grid.ColumnDefinitions>
+                        <TextBox Name="txtCacheDir" Grid.Column="0" Height="30" VerticalContentAlignment="Center" Padding="6,2" ToolTip="The local folder where files are temporarily stored during transfers. An SSD with plenty of free space is recommended." />
+                        <Button Name="btnBrowseCache" Grid.Column="1" Content="Browse" Margin="6,0,0,0" Height="30" Background="#E2E8F0" Foreground="#0F172A"/>
+                    </Grid>
+                    <Grid Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="15"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <Label Content="Max Cache Storage Size (GB)" Padding="0,2" ToolTip="The maximum amount of local disk space Rclone will use for caching files." />
+                            <TextBox Name="txtCacheSize" Height="30" VerticalContentAlignment="Center" Padding="6,2" ToolTip="The maximum amount of local disk space Rclone will use for caching files." />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <Label Content="Cache TTL (Hours)" Padding="0,2" ToolTip="How long (in hours) an inactive file stays in the local cache before being deleted." />
+                            <TextBox Name="txtCacheAge" Height="30" VerticalContentAlignment="Center" Padding="6,2" ToolTip="How long (in hours) an inactive file stays in the local cache before being deleted." />
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </Border>
 
-        <Grid Margin="0,0,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="15"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-            <StackPanel Grid.Column="0">
-                <Label Content="Parallel Transfers" ToolTip="Number of file transfers rclone can run at the same time. Higher can improve throughput on fast networks." />
-                <TextBox Name="txtTransfers" Height="28" ToolTip="Number of file transfers rclone can run at the same time. Higher can improve throughput on fast networks." />
-            </StackPanel>
-            <StackPanel Grid.Column="2">
-                <Label Content="Metadata Checkers" ToolTip="Number of parallel metadata/listing checks. Higher can improve large folder scans." />
-                <TextBox Name="txtCheckers" Height="28" ToolTip="Number of parallel metadata/listing checks. Higher can improve large folder scans." />
-            </StackPanel>
-        </Grid>
+            <Border Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="Transfer &amp; Network Performance" FontWeight="Bold" FontSize="14.5" Foreground="#0F172A" Margin="0,0,0,8"/>
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="15"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <Label Content="Parallel Files (--transfers)" Padding="0,2" ToolTip="Number of separate files rclone uploads/downloads simultaneously." />
+                            <TextBox Name="txtTransfers" Height="30" VerticalContentAlignment="Center" Padding="6,2" ToolTip="Number of separate files rclone uploads/downloads simultaneously." />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <Label Content="Metadata Checkers" Padding="0,2" ToolTip="Number of parallel metadata/listing checks." />
+                            <TextBox Name="txtCheckers" Height="30" VerticalContentAlignment="Center" Padding="6,2" ToolTip="Number of parallel metadata/listing checks." />
+                        </StackPanel>
+                    </Grid>
+                    <Grid Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="15"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <Label Content="Buffer per Open File (MB)" Padding="0,2" ToolTip="RAM buffer rclone uses for each open file." />
+                            <TextBox Name="txtBufferMb" Height="30" VerticalContentAlignment="Center" Padding="6,2" ToolTip="RAM buffer rclone uses for each open file." />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <Label Content="Read Ahead (MB)" Padding="0,2" ToolTip="Extra sequential read-ahead used with the full VFS cache." />
+                            <TextBox Name="txtReadAheadMb" Height="30" VerticalContentAlignment="Center" Padding="6,2" ToolTip="Extra sequential read-ahead used with the full VFS cache." />
+                        </StackPanel>
+                    </Grid>
+                    <Grid Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="15"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <Label Content="Streams per Large File (1 - 12)" Padding="0,2" ToolTip="Parallel streams rclone splits a single file (>= 64 MB) into during download/VFS reads (1 to 12, default 8)." />
+                            <Grid Height="30">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <Slider Name="sldMtStreams" Grid.Column="0" Minimum="1" Maximum="12" TickFrequency="1" IsSnapToTickEnabled="True" VerticalAlignment="Center" ToolTip="Parallel streams rclone uses for files >= 64 MB (1 to 12, default 8)." />
+                                <Border Grid.Column="1" Background="#DBEAFE" CornerRadius="6" Padding="8,3" Margin="10,0,0,0" MinWidth="36" VerticalAlignment="Center">
+                                    <TextBlock Name="txtMtStreamsVal" Text="8" FontWeight="Bold" Foreground="#1E40AF" HorizontalAlignment="Center"/>
+                                </Border>
+                            </Grid>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <Label Content="Read Chunk Size (MB)" Padding="0,2" ToolTip="Chunk size for VFS and multi-thread downloads." />
+                            <TextBox Name="txtChunkMb" Height="30" VerticalContentAlignment="Center" Padding="6,2" ToolTip="Chunk size for VFS and multi-thread downloads." />
+                        </StackPanel>
+                    </Grid>
+                    <CheckBox Name="chkDefaultHttp11" Content="Default to HTTP/1.1 (Disable HTTP/2) for new drives" FontWeight="SemiBold" Foreground="#334155" Margin="0,12,0,2" ToolTip="When enabled, newly created drive connections default to HTTP/1.1 (--disable-http2). Existing drives keep their own per-drive setting." />
+                    <CheckBox Name="chkNetworkMode" Content="Mount as Network Drive (--network-mode)" FontWeight="SemiBold" Foreground="#334155" Margin="0,8,0,2" ToolTip="Mounts buckets as Windows Network Drives via WinFsp, avoiding Windows Search indexing and local-disk scanning delays in File Explorer." />
+                </StackPanel>
+            </Border>
 
-        <Grid Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="15"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-            <StackPanel Grid.Column="0">
-                <Label Content="Buffer per Open File (MB)" ToolTip="RAM buffer rclone uses for each open file. Higher can improve streaming reads and writes." />
-                <TextBox Name="txtBufferMb" Height="28" ToolTip="RAM buffer rclone uses for each open file. Higher can improve streaming reads and writes." />
-            </StackPanel>
-            <StackPanel Grid.Column="2">
-                <Label Content="Read Ahead (MB)" ToolTip="Extra sequential read-ahead used with the full VFS cache. Higher can improve large file reads." />
-                <TextBox Name="txtReadAheadMb" Height="28" ToolTip="Extra sequential read-ahead used with the full VFS cache. Higher can improve large file reads." />
-            </StackPanel>
-        </Grid>
+            <Border Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="Read Optimization" FontWeight="Bold" FontSize="14.5" Foreground="#0F172A" Margin="0,0,0,8"/>
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="15"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <Label Content="Directory Cache Time (Minutes)" Padding="0,2" ToolTip="How long folder listings are cached locally before rclone re-reads them from GCS. Set 0 for a 15s window." />
+                            <TextBox Name="txtDirCacheMin" Height="30" VerticalContentAlignment="Center" Padding="6,2" ToolTip="How long folder listings are cached locally before rclone re-reads them from GCS. Set 0 for a 15s window." />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <Label Content="Attribute Timeout (Seconds)" Padding="0,2" ToolTip="How long Windows caches a file's attributes (size, dates) before rclone re-checks them." />
+                            <TextBox Name="txtAttrTimeoutSec" Height="30" VerticalContentAlignment="Center" Padding="6,2" ToolTip="How long Windows caches a file's attributes (size, dates) before rclone re-checks them." />
+                        </StackPanel>
+                    </Grid>
+                    <Grid Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="15"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <CheckBox Name="chkFastFingerprint" Grid.Column="0" Content="Fast Fingerprint" FontWeight="SemiBold" Foreground="#334155" Margin="0,6,0,2" ToolTip="Uses size + modtime instead of full hash for cached file validation." />
+                        <CheckBox Name="chkNoChecksum" Grid.Column="2" Content="Skip Checksum (No Checksum)" FontWeight="SemiBold" Foreground="#334155" Margin="0,6,0,2" ToolTip="Skips MD5 verification on read/write for faster transfers." />
+                    </Grid>
+                    <CheckBox Name="chkNoModtime" Content="Skip Modification Times (No Modtime)" FontWeight="SemiBold" Foreground="#334155" Margin="0,8,0,2" ToolTip="Skips modification time reads/writes for faster listings and uploads." />
+                </StackPanel>
+            </Border>
 
-        <Grid Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="15"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-            <StackPanel Grid.Column="0">
-                <Label Content="Multi-thread Streams" ToolTip="Parallel streams rclone can use for larger downloads." />
-                <TextBox Name="txtMtStreams" Height="28" ToolTip="Parallel streams rclone can use for larger downloads." />
-            </StackPanel>
-            <StackPanel Grid.Column="2">
-                <Label Content="Read Chunk Size (MB)" ToolTip="Chunk size for VFS and multi-thread downloads. Larger chunks can improve high-bandwidth reads but use more memory." />
-                <TextBox Name="txtChunkMb" Height="28" ToolTip="Chunk size for VFS and multi-thread downloads. Larger chunks can improve high-bandwidth reads but use more memory." />
-            </StackPanel>
-        </Grid>
-
-        <Button Name="btnSaveGlobal" Content="Save Settings" Margin="0,20,0,0" HorizontalAlignment="Right" Width="110" Height="35" Background="#3B82F6" Foreground="White" FontWeight="Bold" />
-    </StackPanel></Border>
+            <Button Name="btnSaveGlobal" Content="Save Settings" HorizontalAlignment="Right" Width="130" Height="36" Background="#3B82F6" Foreground="White" FontWeight="Bold" />
+        </StackPanel></Border>
+    </ScrollViewer>
 </Window>
 "@
 
@@ -1565,8 +1342,10 @@ $lstMounts = $window.FindName("lstMounts")
 $txtEditorTitle = $window.FindName("txtEditorTitle")
 $cmbBucket = $window.FindName("cmbBucket"); $txtProject = $window.FindName("txtProject"); $cmbDrive = $window.FindName("cmbDrive")
 $chkAutoMount = $window.FindName("chkAutoMount")
+$chkMountHttp11 = $window.FindName("chkMountHttp11")
 $btnGlobalSet = $window.FindName("btnGlobalSet"); $btnDelete = $window.FindName("btnDelete")
 $btnResetForm = $window.FindName("btnResetForm"); $btnFetchBuckets = $window.FindName("btnFetchBuckets")
+$btnOpenDrive = $window.FindName("btnOpenDrive")
 $btnConnect = $window.FindName("btnConnect"); $btnDisconnect = $window.FindName("btnDisconnect"); $btnSaveMount = $window.FindName("btnSaveMount")
 
 $btnSignIn = $window.FindName("btnSignIn")
@@ -1607,12 +1386,12 @@ $notifyIcon.Add_DoubleClick({
 })
 $window.Add_StateChanged({
     if ($window.WindowState -eq [System.Windows.WindowState]::Minimized) {
-        $window.ShowInTaskbar = $false
-        $notifyIcon.Visible = $true
+        $window.ShowInTaskbar = $true
     }
 })
 $window.Add_Closed({
     $global:WindowClosed = $true
+    if ($global:HealthTimer) { try { $global:HealthTimer.Stop() } catch { } }
     Stop-AllConsoleFolderDeleteWatchers
     try {
         $notifyIcon.Visible = $false
@@ -1642,17 +1421,34 @@ function Update-StartupShortcut {
     }
 }
 
-function Refresh-Sidebar {
+function Update-Sidebar($PidMap = $null) {
+    $activePids = if ($null -ne $PidMap) { $PidMap } else { Get-ActiveMountPidMap }
     $listData = @()
     foreach ($m in $global:appConfig.Mounts) {
-        $isRunning = $null -ne (Get-MountPID $m.DriveLetter)
-        $statusText = if ($isRunning) { "Active" } else { "Disconnected" }
-        if ($m.AutoMount) { $statusText += " (Auto)" }
+        $isRunning = $null -ne (Get-MountPID $m.DriveLetter $activePids)
+        $statusText = if ($isRunning) { "Mounted" } else { "Disconnected" }
+        $statusBg = if ($isRunning) { "#065F46" } else { "#334155" }
+        $statusFg = if ($isRunning) { "#6EE7B7" } else { "#CBD5E1" }
+        $metaParts = @()
+        if ($m.AutoMount) { $metaParts += "Auto" }
+        if ($null -ne $m.PSObject.Properties['DisableHttp2'] -and [bool]$m.DisableHttp2) { $metaParts += "HTTP/1.1" }
+        $metaTag = $metaParts -join " · "
 
-        $listData += [PSCustomObject]@{ Id = $m.Id; DisplayName = "$($m.DriveLetter) $($m.BucketName)"; Status = $statusText }
+        $listData += [PSCustomObject]@{
+            Id          = $m.Id
+            DisplayName = "$($m.DriveLetter) $($m.BucketName)"
+            Status      = $statusText
+            StatusBg    = $statusBg
+            StatusFg    = $statusFg
+            MetaTag     = $metaTag
+        }
     }
     $lstMounts.ItemsSource = $listData
     $lstMounts.Items.Refresh()
+}
+
+function Get-UsedDriveLetters {
+    return @([System.IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.TrimEnd('\').ToUpperInvariant() })
 }
 
 function Reset-Editor {
@@ -1662,17 +1458,19 @@ function Reset-Editor {
     $cmbBucket.Text = ""
     $cmbBucket.ItemsSource = $null
     $chkAutoMount.IsChecked = $false
+    $chkMountHttp11.IsChecked = ((Convert-ToBoolText (Get-GlobalConfigValue "DisableHttp2") "False") -eq "True")
     
     $pnlMountDetails.IsEnabled = $global:IsAuthenticated
     
     $lstMounts.SelectedItem = $null
+    $btnOpenDrive.IsEnabled = $false
     $btnConnect.IsEnabled = $false
     $btnDisconnect.IsEnabled = $false
     $btnDelete.IsEnabled = $false
     $btnSaveMount.Content = "Save and Mount"
 
-    $existingDrives = (Get-CimInstance Win32_LogicalDisk).DeviceID
-    $appDrives = $global:appConfig.Mounts.DriveLetter
+    $existingDrives = Get-UsedDriveLetters
+    $appDrives = @($global:appConfig.Mounts | ForEach-Object { $_.DriveLetter })
     $freeLetter = "X:"
     foreach ($ascii in 90..68) {
         $l = [char]$ascii + ":"
@@ -1689,7 +1487,7 @@ function Reset-Editor {
     $cmbDrive.SelectedItem = $freeLetter
 }
 
-function Load-IntoEditor($MountId) {
+function Import-IntoEditor($MountId) {
     if (-not $MountId -or $MountId -eq "NEW") { 
         Reset-Editor
         return 
@@ -1704,16 +1502,16 @@ function Load-IntoEditor($MountId) {
     
     $cmbBucket.ItemsSource = $null
     $cmbBucket.Text = $m.BucketName; $txtProject.Text = $m.ProjectId; $chkAutoMount.IsChecked = [bool]$m.AutoMount
+    $chkMountHttp11.IsChecked = if ($null -ne $m.PSObject.Properties['DisableHttp2']) { [bool]$m.DisableHttp2 } else { $false }
 
-    $existingDrives = Get-CimInstance Win32_LogicalDisk
+    $existingDrives = Get-UsedDriveLetters
+    $appDrives = @($global:appConfig.Mounts | Where-Object { $_.Id -ne $m.Id } | ForEach-Object { $_.DriveLetter })
     $driveOptions = @()
     foreach ($ascii in 68..90) {
         $letter = [char]$ascii + ":"
-        $inUseByOS = $existingDrives | Where-Object DeviceID -eq $letter
-        $inUseByApp = $global:appConfig.Mounts | Where-Object { $_.DriveLetter -eq $letter -and $_.Id -ne $m.Id }
-        
-        if (-not $inUseByOS -and -not $inUseByApp) { $driveOptions += $letter }
-        elseif ($letter -eq $m.DriveLetter) { $driveOptions += $letter }
+        if (($existingDrives -notcontains $letter -and $appDrives -notcontains $letter) -or $letter -eq $m.DriveLetter) {
+            $driveOptions += $letter
+        }
     }
     $cmbDrive.ItemsSource = $driveOptions
     $cmbDrive.SelectedItem = $m.DriveLetter
@@ -1728,26 +1526,102 @@ function Load-IntoEditor($MountId) {
 function Update-UIAuthState {
     $rCmd = Get-RcloneExe
     if (-not $rCmd) { return }
-    
-    $res = Invoke-SilentProcess $rCmd "listremotes"
-    if ($res.Output -match "gcs_base:") {
-        $global:IsAuthenticated = $true
-        
-        try {
-            $dumpRes = Invoke-SilentProcess $rCmd "config dump"
-            $confJson = $dumpRes.Output | ConvertFrom-Json
-            $tokenJson = $confJson.gcs_base.token | ConvertFrom-Json
-            
-            $userInfo = Invoke-RestMethod -Uri "https://www.googleapis.com/oauth2/v1/userinfo?access_token=$($tokenJson.access_token)" -ErrorAction Stop
-            $txtAuthStatus.Text = "[OK] Signed in as: $($userInfo.email)"
-        } catch {
-            $txtAuthStatus.Text = "[OK] Authenticated Successfully"
+
+    $showRes = Invoke-SilentProcess $rCmd "config show gcs_base"
+    if ($showRes.ExitCode -ne 0 -or $showRes.Output -notmatch "(?m)^\[gcs_base\]") { return }
+
+    $global:IsAuthenticated = $true
+    $emailText = "[OK] Authenticated Successfully"
+    try {
+        if ($showRes.Output -match "(?m)^token\s*=\s*(\{.*\})") {
+            $tokenJson = $Matches[1].Trim() | ConvertFrom-Json
+            if ($tokenJson.access_token) {
+                $userInfo = Invoke-RestMethod -Uri "https://www.googleapis.com/oauth2/v1/userinfo?access_token=$($tokenJson.access_token)" -TimeoutSec 3 -ErrorAction Stop
+                if ($userInfo.email) { $emailText = "[OK] Signed in as: $($userInfo.email)" }
+            }
         }
-        
-        $txtAuthStatus.Foreground = "#10B981"
-        $pnlMountDetails.IsEnabled = $true
-        $btnSignIn.Content = "Re-Authenticate"
-    }
+    } catch { }
+
+    $txtAuthStatus.Text = $emailText
+    $txtAuthStatus.Foreground = "#10B981"
+    $pnlMountDetails.IsEnabled = $true
+    $btnSignIn.Content = "Re-Authenticate"
+}
+
+function Start-AsyncAuthCheck {
+    $rCmd = Get-RcloneExe
+    if (-not $rCmd) { return }
+
+    $txtAuthStatus.Text = "Checking Google Cloud session..."
+    $txtAuthStatus.Foreground = "#64748B"
+
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript({
+        param($RcloneExe)
+        $result = [PSCustomObject]@{ Authenticated = $false; StatusText = "" }
+        try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $RcloneExe
+            $psi.Arguments = "config show gcs_base"
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $out = $proc.StandardOutput.ReadToEnd()
+            $proc.WaitForExit(5000) | Out-Null
+
+            if ($proc.ExitCode -eq 0 -and $out -match "(?m)^\[gcs_base\]") {
+                $result.Authenticated = $true
+                $result.StatusText = "[OK] Authenticated Successfully"
+                try {
+                    if ($out -match "(?m)^token\s*=\s*(\{.*\})") {
+                        $tokenJson = $Matches[1].Trim() | ConvertFrom-Json
+                        if ($tokenJson.access_token) {
+                            $userInfo = Invoke-RestMethod -Uri "https://www.googleapis.com/oauth2/v1/userinfo?access_token=$($tokenJson.access_token)" -TimeoutSec 3 -ErrorAction Stop
+                            if ($userInfo.email) { $result.StatusText = "[OK] Signed in as: $($userInfo.email)" }
+                        }
+                    }
+                } catch { }
+            }
+        } catch { }
+        return $result
+    }).AddArgument($rCmd)
+
+    $handle = $ps.BeginInvoke()
+    $timer = New-Object System.Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromMilliseconds(100)
+    $timer.Tag = [PSCustomObject]@{ PowerShell = $ps; Handle = $handle }
+    $timer.Add_Tick({
+        param($sender, $e)
+        $ctx = $sender.Tag
+        if ($ctx.Handle.IsCompleted -or $global:WindowClosed) {
+            $sender.Stop()
+            try {
+                if (-not $global:WindowClosed) {
+                    $res = $ctx.PowerShell.EndInvoke($ctx.Handle) | Select-Object -First 1
+                    if ($res -and $res.Authenticated) {
+                        $global:IsAuthenticated = $true
+                        $txtAuthStatus.Text = $res.StatusText
+                        $txtAuthStatus.Foreground = "#10B981"
+                        $pnlMountDetails.IsEnabled = $true
+                        $btnSignIn.Content = "Re-Authenticate"
+                    } else {
+                        $txtAuthStatus.Text = "[LOCKED] Form locked. Please sign in first."
+                        $txtAuthStatus.Foreground = "#EF4444"
+                    }
+                }
+            } catch {
+                if (-not $global:WindowClosed) {
+                    $txtAuthStatus.Text = "[LOCKED] Form locked. Please sign in first."
+                    $txtAuthStatus.Foreground = "#EF4444"
+                }
+            } finally {
+                try { $ctx.PowerShell.Dispose() } catch { }
+            }
+        }
+    })
+    $timer.Start()
 }
 
 # --- 10. Event Listeners ---
@@ -1773,6 +1647,7 @@ $btnSignIn.Add_Click({
         foreach ($z in $zombies) { Stop-Process -Id $z.ProcessId -Force -ErrorAction SilentlyContinue }
     }
 
+    $global:IsAuthenticated = $false
     Invoke-SilentProcess $rCmd "config delete gcs_base" | Out-Null
 
     $authLogPath = "$configPath\auth_debug.log"
@@ -1802,20 +1677,33 @@ $lstMounts.Add_SelectionChanged({
         $m = $global:appConfig.Mounts | Where-Object { $_.Id -eq $mId }
         
         if (Get-MountPID $m.DriveLetter) {
+            $btnOpenDrive.IsEnabled = $true
             $btnConnect.IsEnabled = $false
             $btnDisconnect.IsEnabled = $true
         } else {
+            $btnOpenDrive.IsEnabled = $false
             $btnConnect.IsEnabled = $true
             $btnDisconnect.IsEnabled = $false
         }
     } else {
+        $btnOpenDrive.IsEnabled = $false
         $btnConnect.IsEnabled = $false
         $btnDisconnect.IsEnabled = $false
     }
 })
 
+$btnOpenDrive.Add_Click({
+    if ($lstMounts.SelectedItem) {
+        $m = $global:appConfig.Mounts | Where-Object { $_.Id -eq $lstMounts.SelectedItem.Id }
+        if ($m -and (Get-MountPID $m.DriveLetter)) {
+            $drivePath = "$($m.DriveLetter.TrimEnd(':')):\"
+            Start-Process "explorer.exe" $drivePath
+        }
+    }
+})
+
 $lstMounts.Add_MouseDoubleClick({
-    if ($lstMounts.SelectedItem) { Load-IntoEditor $lstMounts.SelectedItem.Id }
+    if ($lstMounts.SelectedItem) { Import-IntoEditor $lstMounts.SelectedItem.Id }
 })
 
 $btnResetForm.Add_Click({ Reset-Editor })
@@ -1871,11 +1759,14 @@ $btnGlobalSet.Add_Click({
     $txtCacheDir = $setWindow.FindName("txtCacheDir"); $txtCacheSize = $setWindow.FindName("txtCacheSize"); $txtCacheAge = $setWindow.FindName("txtCacheAge")
     $txtTransfers = $setWindow.FindName("txtTransfers"); $txtCheckers = $setWindow.FindName("txtCheckers")
     $txtBufferMb = $setWindow.FindName("txtBufferMb"); $txtReadAheadMb = $setWindow.FindName("txtReadAheadMb")
-    $txtMtStreams = $setWindow.FindName("txtMtStreams"); $txtChunkMb = $setWindow.FindName("txtChunkMb")
+    $sldMtStreams = $setWindow.FindName("sldMtStreams"); $txtMtStreamsVal = $setWindow.FindName("txtMtStreamsVal"); $txtChunkMb = $setWindow.FindName("txtChunkMb")
+    $chkDefaultHttp11 = $setWindow.FindName("chkDefaultHttp11"); $chkNetworkMode = $setWindow.FindName("chkNetworkMode")
+    $txtDirCacheMin = $setWindow.FindName("txtDirCacheMin"); $txtAttrTimeoutSec = $setWindow.FindName("txtAttrTimeoutSec")
+    $chkFastFingerprint = $setWindow.FindName("chkFastFingerprint"); $chkNoChecksum = $setWindow.FindName("chkNoChecksum"); $chkNoModtime = $setWindow.FindName("chkNoModtime")
     $btnBrowseRc = $setWindow.FindName("btnBrowseRc"); $btnBrowseWf = $setWindow.FindName("btnBrowseWf"); $btnBrowseCache = $setWindow.FindName("btnBrowseCache")
     $btnSaveGlobal = $setWindow.FindName("btnSaveGlobal")
 
-    Ensure-ConfigDefaults $global:appConfig | Out-Null
+    Set-ConfigDefaults $global:appConfig | Out-Null
     $txtRc.Text = $global:appConfig.Global.RclonePath
     $txtWf.Text = $global:appConfig.Global.WinFspPath
     $txtCacheDir.Text = Get-GlobalConfigValue "CacheDir"
@@ -1885,8 +1776,18 @@ $btnGlobalSet.Add_Click({
     $txtCheckers.Text = Get-GlobalConfigValue "CheckerCount"
     $txtBufferMb.Text = Get-GlobalConfigValue "BufferSizeMb"
     $txtReadAheadMb.Text = Get-GlobalConfigValue "ReadAheadMb"
-    $txtMtStreams.Text = Get-GlobalConfigValue "MultiThreadStreams"
+    $mtVal = [int](Convert-ToPositiveIntegerText (Get-GlobalConfigValue "MultiThreadStreams") "8" 1 12)
+    $sldMtStreams.Value = $mtVal
+    $txtMtStreamsVal.Text = "$mtVal"
+    $sldMtStreams.Add_ValueChanged({ $txtMtStreamsVal.Text = "$([int]$sldMtStreams.Value)" })
     $txtChunkMb.Text = Get-GlobalConfigValue "ChunkSizeMb"
+    $chkDefaultHttp11.IsChecked = ((Convert-ToBoolText (Get-GlobalConfigValue "DisableHttp2") "False") -eq "True")
+    $chkNetworkMode.IsChecked = ((Convert-ToBoolText (Get-GlobalConfigValue "NetworkMode") "False") -eq "True")
+    $txtDirCacheMin.Text = Get-GlobalConfigValue "DirCacheTimeMin"
+    $txtAttrTimeoutSec.Text = Get-GlobalConfigValue "AttrTimeoutSec"
+    $chkFastFingerprint.IsChecked = ((Convert-ToBoolText (Get-GlobalConfigValue "FastFingerprint") "True") -eq "True")
+    $chkNoChecksum.IsChecked = ((Convert-ToBoolText (Get-GlobalConfigValue "NoChecksum") "False") -eq "True")
+    $chkNoModtime.IsChecked = ((Convert-ToBoolText (Get-GlobalConfigValue "NoModtime") "False") -eq "True")
 
     $btnBrowseRc.Add_Click({ $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $txtRc.Text = $d.SelectedPath } })
     $btnBrowseWf.Add_Click({ $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $txtWf.Text = $d.SelectedPath } })
@@ -1895,6 +1796,7 @@ $btnGlobalSet.Add_Click({
     $btnSaveGlobal.Add_Click({
         $global:appConfig.Global.RclonePath = $txtRc.Text.Trim()
         $global:appConfig.Global.WinFspPath = $txtWf.Text.Trim()
+        Reset-CachedExePaths
         $cacheDir = if ($txtCacheDir.Text) { $txtCacheDir.Text.Trim() } else { "C:\RcloneCache" }
         Set-GlobalConfigValue "CacheDir" $cacheDir
         Set-GlobalConfigValue "CacheMaxSize" (Convert-ToPositiveIntegerText $txtCacheSize.Text "20" 1 1048576)
@@ -1903,10 +1805,35 @@ $btnGlobalSet.Add_Click({
         Set-GlobalConfigValue "CheckerCount" (Convert-ToPositiveIntegerText $txtCheckers.Text "16" 1 256)
         Set-GlobalConfigValue "BufferSizeMb" (Convert-ToPositiveIntegerText $txtBufferMb.Text "64" 1 4096)
         Set-GlobalConfigValue "ReadAheadMb" (Convert-ToPositiveIntegerText $txtReadAheadMb.Text "256" 0 65536)
-        Set-GlobalConfigValue "MultiThreadStreams" (Convert-ToPositiveIntegerText $txtMtStreams.Text "4" 1 64)
+        Set-GlobalConfigValue "MultiThreadStreams" (Convert-ToPositiveIntegerText "$([int]$sldMtStreams.Value)" "8" 1 12)
         Set-GlobalConfigValue "ChunkSizeMb" (Convert-ToPositiveIntegerText $txtChunkMb.Text "64" 1 4096)
+        Set-GlobalConfigValue "DisableHttp2" $(if ($chkDefaultHttp11.IsChecked) { "True" } else { "False" })
+        Set-GlobalConfigValue "NetworkMode" $(if ($chkNetworkMode.IsChecked) { "True" } else { "False" })
+        Set-GlobalConfigValue "DirCacheTimeMin" (Convert-ToPositiveIntegerText $txtDirCacheMin.Text "5" 0 10080)
+        Set-GlobalConfigValue "AttrTimeoutSec" (Convert-ToPositiveIntegerText $txtAttrTimeoutSec.Text "10" 0 3600)
+        $fastFingerprintText = if ($chkFastFingerprint.IsChecked) { "True" } else { "False" }
+        $noChecksumText = if ($chkNoChecksum.IsChecked) { "True" } else { "False" }
+        $noModtimeText = if ($chkNoModtime.IsChecked) { "True" } else { "False" }
+        Set-GlobalConfigValue "FastFingerprint" $fastFingerprintText
+        Set-GlobalConfigValue "NoChecksum" $noChecksumText
+        Set-GlobalConfigValue "NoModtime" $noModtimeText
         
         Save-Config; $setWindow.Close()
+
+        $pidMap = Get-ActiveMountPidMap
+        $activeMounts = @($global:appConfig.Mounts | Where-Object { $null -ne (Get-MountPID $_.DriveLetter $pidMap) })
+        if ($activeMounts.Count -gt 0) {
+            $remountChoice = [System.Windows.MessageBox]::Show(
+                "Global settings saved.`n`n$($activeMounts.Count) drive(s) are currently mounted. Remount them now so the new settings take effect?",
+                "Remount Active Drives?",
+                [System.Windows.MessageBoxButton]::YesNo,
+                [System.Windows.MessageBoxImage]::Question
+            )
+            if ($remountChoice -eq [System.Windows.MessageBoxResult]::Yes) {
+                foreach ($am in $activeMounts) { Start-MountJob $am | Out-Null }
+                Update-Sidebar
+            }
+        }
     })
     $setWindow.ShowDialog() | Out-Null
 })
@@ -1916,7 +1843,7 @@ $btnDelete.Add_Click({
         $m = $global:appConfig.Mounts | Where-Object { $_.Id -eq $global:CurrentEditId }
         Stop-MountJob $m.DriveLetter
         $global:appConfig.Mounts = @($global:appConfig.Mounts | Where-Object { $_.Id -ne $global:CurrentEditId })
-        Save-Config; Update-StartupShortcut; Refresh-Sidebar
+        Save-Config; Update-StartupShortcut; Update-Sidebar
         Reset-Editor
     }
 })
@@ -1930,16 +1857,18 @@ $btnConnect.Add_Click({
         $m = $global:appConfig.Mounts | Where-Object { $_.Id -eq $lstMounts.SelectedItem.Id }
         $success = Start-MountJob $m
         
-        Refresh-Sidebar
-        $btnConnect.Content = "Connect Drive"
+        Update-Sidebar
+        $btnConnect.Content = "Connect"
         
         if ($success) {
+            $btnOpenDrive.IsEnabled = $true
             $btnDisconnect.IsEnabled = $true
         } else {
+            $btnOpenDrive.IsEnabled = $false
             $btnConnect.IsEnabled = $true
         }
         
-        if ($global:CurrentEditId -eq $m.Id) { Load-IntoEditor $m.Id }
+        if ($global:CurrentEditId -eq $m.Id) { Import-IntoEditor $m.Id }
         foreach ($item in $lstMounts.Items) { if ($item.Id -eq $m.Id) { $lstMounts.SelectedItem = $item; break } }
     }
 })
@@ -1948,9 +1877,9 @@ $btnDisconnect.Add_Click({
     if ($lstMounts.SelectedItem) {
         $m = $global:appConfig.Mounts | Where-Object { $_.Id -eq $lstMounts.SelectedItem.Id }
         Stop-MountJob $m.DriveLetter
-        Refresh-Sidebar
-        $btnConnect.IsEnabled = $true; $btnDisconnect.IsEnabled = $false
-        if ($global:CurrentEditId -eq $m.Id) { Load-IntoEditor $m.Id }
+        Update-Sidebar
+        $btnOpenDrive.IsEnabled = $false; $btnConnect.IsEnabled = $true; $btnDisconnect.IsEnabled = $false
+        if ($global:CurrentEditId -eq $m.Id) { Import-IntoEditor $m.Id }
         foreach ($item in $lstMounts.Items) { if ($item.Id -eq $m.Id) { $lstMounts.SelectedItem = $item; break } }
     }
 })
@@ -1967,7 +1896,7 @@ $btnSaveMount.Add_Click({
     $targetId = $global:CurrentEditId
     if ($targetId -eq "NEW") {
         $targetId = [guid]::NewGuid().ToString()
-        $newMount = [PSCustomObject]@{ Id = $targetId; BucketName = ""; ProjectId = ""; DriveLetter = ""; AutoMount = $false }
+        $newMount = [PSCustomObject]@{ Id = $targetId; BucketName = ""; ProjectId = ""; DriveLetter = ""; AutoMount = $false; DisableHttp2 = $false }
         $global:appConfig.Mounts += $newMount
     }
 
@@ -1977,6 +1906,7 @@ $btnSaveMount.Add_Click({
             $global:appConfig.Mounts[$i].ProjectId = $txtProject.Text.Trim()
             $global:appConfig.Mounts[$i].DriveLetter = $cmbDrive.SelectedItem
             $global:appConfig.Mounts[$i].AutoMount = [bool]$chkAutoMount.IsChecked
+            $global:appConfig.Mounts[$i] | Add-Member -NotePropertyName DisableHttp2 -NotePropertyValue ([bool]$chkMountHttp11.IsChecked) -Force
             
             Save-Config; Update-StartupShortcut
             $success = Start-MountJob $global:appConfig.Mounts[$i]
@@ -1995,7 +1925,7 @@ $btnSaveMount.Add_Click({
         }
     }
     
-    Refresh-Sidebar
+    Update-Sidebar
     Reset-Editor 
     $btnSaveMount.IsEnabled = $true
 })
@@ -2004,19 +1934,55 @@ $btnSaveMount.Add_Click({
 $startHidden = $false
 if ($AutoMount) {
     $startHidden = $true
-    Start-Sleep -Seconds 20
+    # Smart network-ready wait (mounts immediately once GCS DNS resolves, up to 20s max)
+    for ($waitSec = 0; $waitSec -lt 20; $waitSec++) {
+        try {
+            $addrs = [System.Net.Dns]::GetHostAddresses("storage.googleapis.com")
+            if ($addrs -and $addrs.Count -gt 0) { break }
+        } catch { }
+        Start-Sleep -Seconds 1
+    }
     foreach ($m in $global:appConfig.Mounts) { if ($m.AutoMount -eq $true) { Start-MountJob $m | Out-Null } }
 }
 
 # --- 12. Launch & Init ---
-Update-UIAuthState # Validates saved token to automatically unlock form on launch
-Refresh-Sidebar
+$initPidMap = Get-ActiveMountPidMap
+Update-Sidebar $initPidMap
 Reset-Editor
 foreach ($m in $global:appConfig.Mounts) {
-    if (Get-MountPID $m.DriveLetter) {
+    if (Get-MountPID $m.DriveLetter $initPidMap) {
         Start-ConsoleFolderDeleteWatcher $m
     }
 }
+
+$global:LastMountStateSig = ""
+$global:HealthTimer = New-Object System.Windows.Threading.DispatcherTimer
+$global:HealthTimer.Interval = [TimeSpan]::FromSeconds(5)
+$global:HealthTimer.Add_Tick({
+    if ($global:WindowClosed -or $window.WindowState -eq [System.Windows.WindowState]::Minimized) { return }
+    $pidMap = Get-ActiveMountPidMap
+    $sigParts = @()
+    foreach ($m in $global:appConfig.Mounts) {
+        $running = ($null -ne (Get-MountPID $m.DriveLetter $pidMap)) -and (Test-Path "$($m.DriveLetter.TrimEnd(':')):\")
+        $sigParts += "$($m.Id):$running"
+    }
+    $sig = $sigParts -join "|"
+    if ($sig -ne $global:LastMountStateSig) {
+        $global:LastMountStateSig = $sig
+        $selId = if ($lstMounts.SelectedItem) { $lstMounts.SelectedItem.Id } else { $null }
+        Update-Sidebar $pidMap
+        if ($selId) {
+            foreach ($item in $lstMounts.Items) {
+                if ($item.Id -eq $selId) { $lstMounts.SelectedItem = $item; break }
+            }
+        }
+    }
+})
+
+$window.Add_ContentRendered({
+    Start-AsyncAuthCheck
+    $global:HealthTimer.Start()
+})
 
 if ($startHidden) {
     $window.WindowState = [System.Windows.WindowState]::Minimized
