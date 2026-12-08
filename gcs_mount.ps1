@@ -932,6 +932,86 @@ function Stop-MountJob($DriveLetter) {
     }
 }
 
+function Get-WinFspNetworkProviderStatus {
+    $svcPath = "HKLM:\SYSTEM\CurrentControlSet\Services\WinFsp.Np\NetworkProvider"
+    $orderPath = "HKLM:\SYSTEM\CurrentControlSet\Control\NetworkProvider\Order"
+    $hwOrderPath = "HKLM:\SYSTEM\CurrentControlSet\Control\NetworkProvider\HwOrder"
+
+    $svcInstalled = Test-Path $svcPath
+    $orderVal = ""
+    $hwOrderVal = ""
+    try { $orderVal = [string](Get-ItemPropertyValue -Path $orderPath -Name "ProviderOrder" -ErrorAction Stop) } catch { }
+    try { $hwOrderVal = [string](Get-ItemPropertyValue -Path $hwOrderPath -Name "ProviderOrder" -ErrorAction Stop) } catch { }
+
+    $orderItems = @($orderVal -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $hwOrderItems = @($hwOrderVal -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
+    $inOrder = $orderItems -contains "WinFsp.Np"
+    $inHwOrder = $hwOrderItems -contains "WinFsp.Np"
+    $corruptedSplit = (($orderVal -match '(?i)(^|,)WinFsp,Np(,|$)') -or ($hwOrderVal -match '(?i)(^|,)WinFsp,Np(,|$)'))
+
+    $isHealthy = $svcInstalled -and $inOrder -and $inHwOrder -and (-not $corruptedSplit)
+    $reason = ""
+    if (-not $svcInstalled) {
+        $reason = "WinFsp.Np network provider service is not registered in HKLM."
+    } elseif ($corruptedSplit) {
+        $reason = "Windows NetworkProvider ProviderOrder contains corrupted 'WinFsp,Np' instead of 'WinFsp.Np'."
+    } elseif (-not $inOrder -or -not $inHwOrder) {
+        $reason = "WinFsp.Np is missing from Windows NetworkProvider Order/HwOrder."
+    }
+
+    return [PSCustomObject]@{
+        IsHealthy         = $isHealthy
+        ServiceInstalled  = $svcInstalled
+        OrderValue        = $orderVal
+        HwOrderValue      = $hwOrderVal
+        HasCorruptedSplit = $corruptedSplit
+        Reason            = $reason
+    }
+}
+
+function Format-RepairedProviderOrder([string]$CurrentValue) {
+    $fixed = [regex]::Replace($CurrentValue, '(?i)(^|,)WinFsp,Np(?=,|$)', '${1}WinFsp.Np')
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($item in ($fixed -split ',')) {
+        $t = $item.Trim()
+        if ($t -and -not ($parts -contains $t)) {
+            $parts.Add($t)
+        }
+    }
+    if (-not ($parts -contains "WinFsp.Np")) {
+        $parts.Insert(0, "WinFsp.Np")
+    }
+    return ($parts -join ',')
+}
+
+function Repair-WinFspNetworkProviderOrder {
+    $status = Get-WinFspNetworkProviderStatus
+    if ($status.IsHealthy) { return $true }
+    if (-not $status.ServiceInstalled) { return $false }
+
+    $newOrder = Format-RepairedProviderOrder $status.OrderValue
+    $newHwOrder = Format-RepairedProviderOrder $status.HwOrderValue
+
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    try {
+        if ($isAdmin) {
+            Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\NetworkProvider\Order" -Name "ProviderOrder" -Value $newOrder -ErrorAction Stop
+            Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\NetworkProvider\HwOrder" -Name "ProviderOrder" -Value $newHwOrder -ErrorAction Stop
+        } else {
+            $escOrder = $newOrder.Replace("'", "''")
+            $escHwOrder = $newHwOrder.Replace("'", "''")
+            $cmd = "Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\NetworkProvider\Order' -Name 'ProviderOrder' -Value '$escOrder'; Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\NetworkProvider\HwOrder' -Name 'ProviderOrder' -Value '$escHwOrder'"
+            $proc = Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $cmd) -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+            if ($proc.ExitCode -ne 0) { return $false }
+        }
+    } catch {
+        return $false
+    }
+
+    return (Get-WinFspNetworkProviderStatus).IsHealthy
+}
+
 function Start-MountJob($MountConfig) {
     $rCmd = Get-RcloneExe
     if (-not $rCmd) {
@@ -978,7 +1058,15 @@ function Start-MountJob($MountConfig) {
         $useHttp11 = ((Convert-ToBoolText (Get-GlobalConfigValue "DisableHttp2") "False") -eq "True")
     }
     $httpArgs = if ($useHttp11) { "--disable-http2" } else { "" }
-    $networkArgs = if ($networkMode) { "--network-mode" } else { "" }
+    $networkArgs = ""
+    if ($networkMode) {
+        $npStatus = Get-WinFspNetworkProviderStatus
+        if ($npStatus.IsHealthy) {
+            $networkArgs = "--network-mode"
+        } else {
+            Add-Content -Path $global:logPath -Value "$(Get-Date -Format 'yyyy/MM/dd HH:mm:ss') WARN  : Bypassing --network-mode for $($MountConfig.DriveLetter) to prevent 'Disconnected Network Drive' in File Explorer ($($npStatus.Reason))" -ErrorAction SilentlyContinue
+        }
+    }
 
     # GCS has no native folder objects or change polling, so preserve directory markers.
     # Directory cache time controls how long listings are cached before re-reading from GCS.
@@ -1808,7 +1896,39 @@ $btnGlobalSet.Add_Click({
         Set-GlobalConfigValue "MultiThreadStreams" (Convert-ToPositiveIntegerText "$([int]$sldMtStreams.Value)" "8" 1 12)
         Set-GlobalConfigValue "ChunkSizeMb" (Convert-ToPositiveIntegerText $txtChunkMb.Text "64" 1 4096)
         Set-GlobalConfigValue "DisableHttp2" $(if ($chkDefaultHttp11.IsChecked) { "True" } else { "False" })
-        Set-GlobalConfigValue "NetworkMode" $(if ($chkNetworkMode.IsChecked) { "True" } else { "False" })
+        $wantNetworkMode = [bool]$chkNetworkMode.IsChecked
+        if ($wantNetworkMode) {
+            $npStatus = Get-WinFspNetworkProviderStatus
+            if (-not $npStatus.IsHealthy) {
+                $repairChoice = [System.Windows.MessageBox]::Show(
+                    "Windows WinFsp Network Provider is not properly registered:`n$($npStatus.Reason)`n`nWithout this fix, drives mounted with --network-mode will appear as 'Disconnected Network Drive' (red X) in File Explorer.`n`nClick YES to repair the Windows registry entry now (requires Administrator approval), or NO to fall back to standard drive mode.",
+                    "WinFsp Network Provider Issue Detected",
+                    [System.Windows.MessageBoxButton]::YesNo,
+                    [System.Windows.MessageBoxImage]::Warning
+                )
+                if ($repairChoice -eq [System.Windows.MessageBoxResult]::Yes) {
+                    if (Repair-WinFspNetworkProviderOrder) {
+                        [System.Windows.MessageBox]::Show(
+                            "WinFsp.Np Network Provider order has been repaired.`n`nNote: Restart Windows File Explorer (or sign out and back in) so Explorer refreshes its network provider list.",
+                            "Repair Successful",
+                            [System.Windows.MessageBoxButton]::OK,
+                            [System.Windows.MessageBoxImage]::Information
+                        ) | Out-Null
+                    } else {
+                        [System.Windows.MessageBox]::Show(
+                            "Could not repair the WinFsp.Np registry entry (UAC canceled or insufficient permissions). Falling back to standard drive mode so drives display properly.",
+                            "Repair Not Completed",
+                            [System.Windows.MessageBoxButton]::OK,
+                            [System.Windows.MessageBoxImage]::Warning
+                        ) | Out-Null
+                        $wantNetworkMode = $false
+                    }
+                } else {
+                    $wantNetworkMode = $false
+                }
+            }
+        }
+        Set-GlobalConfigValue "NetworkMode" $(if ($wantNetworkMode) { "True" } else { "False" })
         Set-GlobalConfigValue "DirCacheTimeMin" (Convert-ToPositiveIntegerText $txtDirCacheMin.Text "5" 0 10080)
         Set-GlobalConfigValue "AttrTimeoutSec" (Convert-ToPositiveIntegerText $txtAttrTimeoutSec.Text "10" 0 3600)
         $fastFingerprintText = if ($chkFastFingerprint.IsChecked) { "True" } else { "False" }
