@@ -39,6 +39,7 @@ The interface is divided into two areas:
 * **Left Sidebar (`Configured Drives`):**
   * Displays each saved bucket profile with its drive letter, bucket name, a live status pill (**Mounted** in green or **Disconnected** in gray), and tags (**Auto** for login auto-mount, **HTTP/1.1** when HTTP/2 is disabled).
   * **Open in Explorer:** Opens the selected mounted drive directly in Windows File Explorer.
+  * **Preload Folders:** Opens a folder selection window for the selected mounted drive so you can queue one or more folders to warm directory listings and cache all files locally in parallel before opening them in another application.
   * **Connect / Disconnect:** Mounts or unmounts the selected drive without deleting its saved profile.
   * **Global Settings:** Opens the performance, cache, and path configuration window.
 * **Right Panel (`Connection Settings`):**
@@ -68,7 +69,18 @@ The interface is divided into two areas:
 5. Click **Save and Mount**.
 6. Within a couple of seconds, the drive card in **Configured Drives** switches to **Mounted** (green pill). Click **Open in Explorer** to browse `Z:\` like a normal Windows drive.
 
-### Step 4: Edit, Disconnect, or Reconnect a Drive
+### Step 4: Preload & Cache Folders for Faster Access
+Use **Preload Folders** when you need to open folders containing many small files or media files in external software (without waiting on sequential Explorer reads):
+1. In **Configured Drives**, single-click a **Mounted** drive (green pill).
+2. Click **Preload Folders** in the left sidebar (below **Open in Explorer**).
+3. Click **Add Folder...**, browse to a folder inside that mounted drive (for example, `X:\my-dataset`), and click **OK**. Repeat to queue additional folders, or use **Remove Selected** / **Clear All** to adjust the list.
+4. Click **Start Preload**. The tool will:
+   * Refresh and warm the directory listings in memory (`vfs/refresh`).
+   * Warn you if the total size of the selected folders exceeds your configured **Max Cache Storage Size (GB)** in Global Settings.
+   * Download all files in the selected folders into your local cache directory (default `C:\RcloneCache`) using up to 16 parallel streams while showing live file/MB progress.
+5. Click **Cancel** at any time to stop early, or **Close** once caching finishes. Subsequent opens in your software will read directly from your local SSD cache.
+
+### Step 5: Edit, Disconnect, or Reconnect a Drive
 * **Connect / Disconnect:** Single-click a drive card in the sidebar, then click **Connect** or **Disconnect**.
 * **Edit an existing drive:** **Double-click** any drive card in the sidebar to load its profile into the right panel. Make your changes and click **Update and Mount** (or **Update and Restart Mount** if it is currently active).
 * **Delete a drive:** Double-click the drive card to load it, then click **Delete** in the top-right.

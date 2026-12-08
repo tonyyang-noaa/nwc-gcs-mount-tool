@@ -1215,6 +1215,7 @@ function Start-MountJob($MountConfig) {
                 </ListBox>
                 <StackPanel Grid.Row="3" Margin="0,12,0,0">
                     <Button Name="btnOpenDrive" Content="Open in Explorer" Height="34" Background="#3B82F6" Margin="0,0,0,8" IsEnabled="False"/>
+                    <Button Name="btnPreloadFolders" Content="Preload Folders" Height="32" Background="#0EA5E9" Margin="0,0,0,8" IsEnabled="False" ToolTip="Browse and select folders on the mounted drive to warm directory listings and cache all files locally for faster access."/>
                     <Grid Margin="0,0,0,8">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                         <Button Name="btnConnect" Grid.Column="0" Content="Connect" Height="34" Background="#10B981" IsEnabled="False"/>
@@ -1434,6 +1435,7 @@ $chkMountHttp11 = $window.FindName("chkMountHttp11")
 $btnGlobalSet = $window.FindName("btnGlobalSet"); $btnDelete = $window.FindName("btnDelete")
 $btnResetForm = $window.FindName("btnResetForm"); $btnFetchBuckets = $window.FindName("btnFetchBuckets")
 $btnOpenDrive = $window.FindName("btnOpenDrive")
+$btnPreloadFolders = $window.FindName("btnPreloadFolders")
 $btnConnect = $window.FindName("btnConnect"); $btnDisconnect = $window.FindName("btnDisconnect"); $btnSaveMount = $window.FindName("btnSaveMount")
 
 $btnSignIn = $window.FindName("btnSignIn")
@@ -1552,6 +1554,7 @@ function Reset-Editor {
     
     $lstMounts.SelectedItem = $null
     $btnOpenDrive.IsEnabled = $false
+    $btnPreloadFolders.IsEnabled = $false
     $btnConnect.IsEnabled = $false
     $btnDisconnect.IsEnabled = $false
     $btnDelete.IsEnabled = $false
@@ -1766,15 +1769,18 @@ $lstMounts.Add_SelectionChanged({
         
         if (Get-MountPID $m.DriveLetter) {
             $btnOpenDrive.IsEnabled = $true
+            $btnPreloadFolders.IsEnabled = $true
             $btnConnect.IsEnabled = $false
             $btnDisconnect.IsEnabled = $true
         } else {
             $btnOpenDrive.IsEnabled = $false
+            $btnPreloadFolders.IsEnabled = $false
             $btnConnect.IsEnabled = $true
             $btnDisconnect.IsEnabled = $false
         }
     } else {
         $btnOpenDrive.IsEnabled = $false
+        $btnPreloadFolders.IsEnabled = $false
         $btnConnect.IsEnabled = $false
         $btnDisconnect.IsEnabled = $false
     }
@@ -1786,6 +1792,310 @@ $btnOpenDrive.Add_Click({
         if ($m -and (Get-MountPID $m.DriveLetter)) {
             $drivePath = "$($m.DriveLetter.TrimEnd(':')):\"
             Start-Process "explorer.exe" $drivePath
+        }
+    }
+})
+
+function Show-PreloadFoldersDialog($MountConfig) {
+    $driveRoot = "$($MountConfig.DriveLetter.TrimEnd(':')):\"
+    if (-not (Test-Path -LiteralPath $driveRoot)) {
+        [System.Windows.MessageBox]::Show("Drive $($MountConfig.DriveLetter) is not currently accessible.", "Drive Unavailable", 0, 48) | Out-Null
+        return
+    }
+
+    $cDir = Get-GlobalConfigValue "CacheDir"
+    $cSizeGb = [int](Convert-ToPositiveIntegerText (Get-GlobalConfigValue "CacheMaxSize") "20" 1 1048576)
+    $rcPort = Get-RcloneRcPort $MountConfig.DriveLetter
+
+    [xml]$preloadXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Preload Folders to Local Cache - $($MountConfig.DriveLetter) ($($MountConfig.BucketName))"
+        Width="600" Height="470" WindowStartupLocation="CenterOwner" ResizeMode="NoResize" Background="#F1F5F9" FontFamily="Segoe UI">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <Border Grid.Row="0" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,10">
+            <StackPanel>
+                <TextBlock Text="Preload &amp; Cache Folders ($($MountConfig.DriveLetter) → $($MountConfig.BucketName))" FontWeight="Bold" FontSize="14.5" Foreground="#0F172A"/>
+                <TextBlock Text="Warms directory listings and downloads all files in the selected folders into local cache ($cDir, max $cSizeGb GB) using parallel streams." FontSize="12" Foreground="#475569" TextWrapping="Wrap" Margin="0,4,0,0"/>
+            </StackPanel>
+        </Border>
+
+        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,8">
+            <Button Name="btnAddPreloadFolder" Content="Add Folder..." Width="120" Height="32" Background="#0EA5E9" Foreground="White" FontWeight="SemiBold" Margin="0,0,8,0"/>
+            <Button Name="btnRemovePreloadFolder" Content="Remove Selected" Width="125" Height="32" Background="#E2E8F0" Foreground="#0F172A" FontWeight="SemiBold" Margin="0,0,8,0"/>
+            <Button Name="btnClearPreloadFolders" Content="Clear All" Width="90" Height="32" Background="#E2E8F0" Foreground="#0F172A" FontWeight="SemiBold"/>
+        </StackPanel>
+
+        <Border Grid.Row="2" Background="#FFFFFF" BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="6" Padding="4" Margin="0,0,0,12">
+            <ListBox Name="lstPreloadFolders" BorderThickness="0" Background="Transparent" FontSize="12.5" Foreground="#1E293B" SelectionMode="Extended"/>
+        </Border>
+
+        <StackPanel Grid.Row="3" Margin="0,0,0,12">
+            <ProgressBar Name="prgPreload" Height="16" Minimum="0" Maximum="100" Value="0" Foreground="#0EA5E9" Background="#E2E8F0"/>
+            <TextBlock Name="txtPreloadStatus" Text="Add one or more folders from $($MountConfig.DriveLetter) and click Start Preload." FontSize="12" Foreground="#334155" Margin="0,6,0,0" TextTrimming="CharacterEllipsis"/>
+        </StackPanel>
+
+        <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Name="btnStartPreload" Content="Start Preload" Width="130" Height="34" Background="#10B981" Foreground="White" FontWeight="Bold" Margin="0,0,8,0"/>
+            <Button Name="btnClosePreload" Content="Close" Width="100" Height="34" Background="#64748B" Foreground="White" FontWeight="SemiBold"/>
+        </StackPanel>
+    </Grid>
+</Window>
+"@
+
+    $pReader = New-Object System.Xml.XmlNodeReader $preloadXaml
+    $pWin = [Windows.Markup.XamlReader]::Load($pReader)
+    $pWin.Owner = $window
+
+    $btnAddFolder = $pWin.FindName("btnAddPreloadFolder")
+    $btnRemoveFolder = $pWin.FindName("btnRemovePreloadFolder")
+    $btnClearFolders = $pWin.FindName("btnClearPreloadFolders")
+    $lstFolders = $pWin.FindName("lstPreloadFolders")
+    $prgPreload = $pWin.FindName("prgPreload")
+    $txtStatus = $pWin.FindName("txtPreloadStatus")
+    $btnStart = $pWin.FindName("btnStartPreload")
+    $btnClose = $pWin.FindName("btnClosePreload")
+
+    $script:preloadTimer = $null
+    $script:preloadSync = $null
+    $script:preloadPool = $null
+    $script:preloadJobHandle = $null
+
+    $btnAddFolder.Add_Click({
+        $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
+        $fbd.Description = "Select a folder on $($MountConfig.DriveLetter) to preload into local cache"
+        $fbd.SelectedPath = $driveRoot
+        $fbd.ShowNewFolderButton = $false
+        if ($fbd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $chosen = $fbd.SelectedPath.Trim()
+            if (-not $chosen.StartsWith($driveRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                [System.Windows.MessageBox]::Show("Please select a folder inside $($MountConfig.DriveLetter) ($driveRoot).", "Invalid Folder", 0, 48) | Out-Null
+                return
+            }
+            if (-not ($lstFolders.Items -contains $chosen)) {
+                $lstFolders.Items.Add($chosen) | Out-Null
+            }
+        }
+    })
+
+    $btnRemoveFolder.Add_Click({
+        $selected = @($lstFolders.SelectedItems)
+        foreach ($item in $selected) { $lstFolders.Items.Remove($item) }
+    })
+
+    $btnClearFolders.Add_Click({ $lstFolders.Items.Clear() })
+
+    $stopPreloadWorker = {
+        if ($script:preloadSync) { $script:preloadSync.CancelRequested = $true }
+        if ($script:preloadTimer) { $script:preloadTimer.Stop(); $script:preloadTimer = $null }
+        if ($script:preloadPool) {
+            try { $script:preloadPool.Close(); $script:preloadPool.Dispose() } catch { }
+            $script:preloadPool = $null
+        }
+    }
+
+    $btnClose.Add_Click({
+        if ($script:preloadSync -and (-not $script:preloadSync.IsDone)) {
+            $script:preloadSync.CancelRequested = $true
+            $btnClose.IsEnabled = $false
+            $txtStatus.Text = "Canceling preload..."
+        } else {
+            $pWin.Close()
+        }
+    })
+
+    $pWin.Add_Closing({
+        & $stopPreloadWorker
+    })
+
+    $btnStart.Add_Click({
+        if ($lstFolders.Items.Count -eq 0) {
+            [System.Windows.MessageBox]::Show("Please add at least one folder to preload.", "No Folders Selected", 0, 48) | Out-Null
+            return
+        }
+
+        $selectedFolders = @($lstFolders.Items | ForEach-Object { [string]$_ })
+        $btnStart.IsEnabled = $false
+        $btnAddFolder.IsEnabled = $false
+        $btnRemoveFolder.IsEnabled = $false
+        $btnClearFolders.IsEnabled = $false
+        $btnClose.Content = "Cancel"
+        $prgPreload.Value = 0
+        $txtStatus.Text = "Warming directory listings (vfs/refresh)..."
+        [System.Windows.Forms.Application]::DoEvents()
+
+        foreach ($folder in $selectedFolders) {
+            $relPath = $folder.Substring($driveRoot.Length).Replace('\', '/').Trim('/')
+            try {
+                $refreshUri = if ([string]::IsNullOrWhiteSpace($relPath)) {
+                    "http://127.0.0.1:$rcPort/vfs/refresh?recursive=true"
+                } else {
+                    "http://127.0.0.1:$rcPort/vfs/refresh?dir=$([uri]::EscapeDataString($relPath))&recursive=true"
+                }
+                Invoke-RestMethod -Uri $refreshUri -Method Post -TimeoutSec 30 -ErrorAction Stop | Out-Null
+            } catch {
+                Add-Content -Path $global:logPath -Value "$(Get-Date -Format 'yyyy/MM/dd HH:mm:ss') WARN  : vfs/refresh failed for '$folder': $($_.Exception.Message)" -ErrorAction SilentlyContinue
+            }
+        }
+
+        $txtStatus.Text = "Scanning files in selected folder(s)..."
+        [System.Windows.Forms.Application]::DoEvents()
+
+        $fileMap = @{}
+        foreach ($folder in $selectedFolders) {
+            try {
+                foreach ($f in (Get-ChildItem -LiteralPath $folder -File -Recurse -ErrorAction SilentlyContinue)) {
+                    $fileMap[$f.FullName] = [long]$f.Length
+                }
+            } catch { }
+        }
+
+        $allFiles = @($fileMap.Keys)
+        $totalFiles = $allFiles.Count
+        [long]$totalBytes = 0
+        foreach ($len in $fileMap.Values) { $totalBytes += $len }
+
+        if ($totalFiles -eq 0) {
+            $prgPreload.Value = 100
+            $txtStatus.Text = "Directory listings warmed. No files found inside selected folder(s)."
+            $btnStart.IsEnabled = $true
+            $btnAddFolder.IsEnabled = $true
+            $btnRemoveFolder.IsEnabled = $true
+            $btnClearFolders.IsEnabled = $true
+            $btnClose.Content = "Close"
+            return
+        }
+
+        $totalGb = [math]::Round($totalBytes / 1GB, 2)
+        if ($totalBytes -gt ([long]$cSizeGb * 1GB)) {
+            $overChoice = [System.Windows.MessageBox]::Show(
+                "Selected folders contain $totalFiles file(s) totaling $totalGb GB, which exceeds your Max Cache Storage Size ($cSizeGb GB).`n`nOlder cached files will be evicted automatically as space fills. Continue?",
+                "Cache Size Warning",
+                [System.Windows.MessageBoxButton]::YesNo,
+                [System.Windows.MessageBoxImage]::Warning
+            )
+            if ($overChoice -ne [System.Windows.MessageBoxResult]::Yes) {
+                $txtStatus.Text = "Preload canceled before downloading."
+                $btnStart.IsEnabled = $true
+                $btnAddFolder.IsEnabled = $true
+                $btnRemoveFolder.IsEnabled = $true
+                $btnClearFolders.IsEnabled = $true
+                $btnClose.Content = "Close"
+                return
+            }
+        }
+
+        $script:preloadSync = [hashtable]::Synchronized(@{
+            TotalFiles      = $totalFiles
+            TotalBytes      = $totalBytes
+            CompletedFiles  = 0
+            CompletedBytes  = [long]0
+            FailedFiles     = 0
+            CancelRequested = $false
+            IsDone          = $false
+        })
+
+        $queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
+        foreach ($fp in $allFiles) { $queue.Enqueue($fp) }
+
+        $workerCount = [Math]::Min(16, [Math]::Max(1, $totalFiles))
+        $script:preloadPool = [RunspaceFactory]::CreateRunspacePool(1, $workerCount)
+        $script:preloadPool.Open()
+
+        $workerScript = {
+            param($Queue, $Sync)
+            $buf = New-Object byte[] 1048576
+            $item = $null
+            while ((-not $Sync.CancelRequested) -and $Queue.TryDequeue([ref]$item)) {
+                try {
+                    $fs = [System.IO.File]::Open($item, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                    try {
+                        while (-not $Sync.CancelRequested) {
+                            $read = $fs.Read($buf, 0, $buf.Length)
+                            if ($read -le 0) { break }
+                            [System.Threading.Interlocked]::Add([ref]$Sync.CompletedBytes, [long]$read) | Out-Null
+                        }
+                    } finally {
+                        $fs.Dispose()
+                    }
+                    [System.Threading.Interlocked]::Increment([ref]$Sync.CompletedFiles) | Out-Null
+                } catch {
+                    [System.Threading.Interlocked]::Increment([ref]$Sync.FailedFiles) | Out-Null
+                }
+            }
+        }
+
+        $handles = New-Object System.Collections.Generic.List[object]
+        for ($i = 0; $i -lt $workerCount; $i++) {
+            $ps = [PowerShell]::Create()
+            $ps.RunspacePool = $script:preloadPool
+            $ps.AddScript($workerScript).AddArgument($queue).AddArgument($script:preloadSync) | Out-Null
+            $handles.Add([PSCustomObject]@{ PS = $ps; Async = $ps.BeginInvoke() })
+        }
+
+        $script:preloadTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:preloadTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+        $script:preloadTimer.Add_Tick({
+            $doneCount = $script:preloadSync.CompletedFiles + $script:preloadSync.FailedFiles
+            $pct = if ($script:preloadSync.TotalFiles -gt 0) { [int][Math]::Min(100, [Math]::Floor(($doneCount * 100.0) / $script:preloadSync.TotalFiles)) } else { 100 }
+            $prgPreload.Value = $pct
+
+            $doneMb = [math]::Round($script:preloadSync.CompletedBytes / 1MB, 1)
+            $totalMb = [math]::Round($script:preloadSync.TotalBytes / 1MB, 1)
+
+            $allCompleted = $true
+            foreach ($h in $handles) {
+                if (-not $h.Async.IsCompleted) { $allCompleted = $false; break }
+            }
+
+            if ($allCompleted) {
+                $script:preloadTimer.Stop()
+                $script:preloadSync.IsDone = $true
+                foreach ($h in $handles) {
+                    try { $h.PS.EndInvoke($h.Async) | Out-Null } catch { }
+                    try { $h.PS.Dispose() } catch { }
+                }
+                try { $script:preloadPool.Close(); $script:preloadPool.Dispose() } catch { }
+                $script:preloadPool = $null
+
+                if ($script:preloadSync.CancelRequested) {
+                    $txtStatus.Text = "Canceled: $($script:preloadSync.CompletedFiles) / $($script:preloadSync.TotalFiles) files ($doneMb MB) cached."
+                } elseif ($script:preloadSync.FailedFiles -gt 0) {
+                    $txtStatus.Text = "Completed with $($script:preloadSync.FailedFiles) error(s): $($script:preloadSync.CompletedFiles) files ($doneMb MB) cached."
+                } else {
+                    $prgPreload.Value = 100
+                    $txtStatus.Text = "Completed: $($script:preloadSync.CompletedFiles) files ($doneMb MB) cached in $cDir."
+                }
+
+                $btnStart.IsEnabled = $true
+                $btnAddFolder.IsEnabled = $true
+                $btnRemoveFolder.IsEnabled = $true
+                $btnClearFolders.IsEnabled = $true
+                $btnClose.IsEnabled = $true
+                $btnClose.Content = "Close"
+            } else {
+                $txtStatus.Text = "Caching $doneCount / $($script:preloadSync.TotalFiles) files ($pct%) — $doneMb MB / $totalMb MB..."
+            }
+        })
+        $script:preloadTimer.Start()
+    })
+
+    $pWin.ShowDialog() | Out-Null
+}
+
+$btnPreloadFolders.Add_Click({
+    if ($lstMounts.SelectedItem) {
+        $m = $global:appConfig.Mounts | Where-Object { $_.Id -eq $lstMounts.SelectedItem.Id }
+        if ($m -and (Get-MountPID $m.DriveLetter)) {
+            Show-PreloadFoldersDialog $m
         }
     }
 })
@@ -1982,9 +2292,11 @@ $btnConnect.Add_Click({
         
         if ($success) {
             $btnOpenDrive.IsEnabled = $true
+            $btnPreloadFolders.IsEnabled = $true
             $btnDisconnect.IsEnabled = $true
         } else {
             $btnOpenDrive.IsEnabled = $false
+            $btnPreloadFolders.IsEnabled = $false
             $btnConnect.IsEnabled = $true
         }
         
@@ -1998,7 +2310,7 @@ $btnDisconnect.Add_Click({
         $m = $global:appConfig.Mounts | Where-Object { $_.Id -eq $lstMounts.SelectedItem.Id }
         Stop-MountJob $m.DriveLetter
         Update-Sidebar
-        $btnOpenDrive.IsEnabled = $false; $btnConnect.IsEnabled = $true; $btnDisconnect.IsEnabled = $false
+        $btnOpenDrive.IsEnabled = $false; $btnPreloadFolders.IsEnabled = $false; $btnConnect.IsEnabled = $true; $btnDisconnect.IsEnabled = $false
         if ($global:CurrentEditId -eq $m.Id) { Import-IntoEditor $m.Id }
         foreach ($item in $lstMounts.Items) { if ($item.Id -eq $m.Id) { $lstMounts.SelectedItem = $item; break } }
     }
