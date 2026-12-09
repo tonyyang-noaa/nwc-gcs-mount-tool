@@ -37,7 +37,7 @@ Before launching the tool, make sure the following are installed on your Windows
 The interface is divided into two areas:
 
 * **Left Sidebar (`Configured Drives`):**
-  * Displays each saved bucket profile with its drive letter, bucket name, a live status pill (**Mounted** in green or **Disconnected** in gray), and tags (**Auto** for login auto-mount, **HTTP/1.1** when HTTP/2 is disabled).
+  * Displays each saved bucket profile with its drive letter, bucket name, a live status pill (**Mounted** in green or **Disconnected** in gray), and tags (**Auto** for login auto-mount).
   * **Open in Explorer:** Opens the selected mounted drive directly in Windows File Explorer.
   * **Preload Folders:** Opens a folder selection window for the selected mounted drive so you can queue one or more folders to warm directory listings and cache all files locally in parallel before opening them in another application.
   * **Connect / Disconnect:** Mounts or unmounts the selected drive without deleting its saved profile.
@@ -45,7 +45,7 @@ The interface is divided into two areas:
 * **Right Panel (`Connection Settings`):**
   * **Sign In / Re-Authenticate:** Connects your Google Cloud account via OAuth.
   * **New Drive / Delete:** Clears the form to create a new drive profile, or deletes the currently loaded profile.
-  * **Drive Form:** Configure Project ID, Bucket Name, Drive Letter, Auto-mount, and HTTP/1.1 protocol override.
+  * **Drive Form:** Configure Project ID, Bucket Name, Drive Letter, and Auto-mount.
 
 ---
 
@@ -65,16 +65,16 @@ The interface is divided into two areas:
 1. *(Optional)* Enter your GCP **Project ID** (for example, `acme-cloud-sandbox-01`) and click **Fetch Buckets** to populate the **Bucket Name** dropdown. If you already know the bucket name, you can type it directly into **Bucket Name (Required)** (e.g., `demo-media-archive`) and leave Project ID blank.
 2. Choose an available **Drive Letter** (e.g., `Z:`).
 3. *(Optional)* Check **Auto-mount this drive at Windows login** if you want Windows to mount it automatically on startup.
-4. *(Optional)* Leave **Force HTTP/1.1 (Disable HTTP/2) for this drive** unchecked for normal networks. Check it only if you are behind a corporate proxy that struggles with HTTP/2 or see throughput stalls on a high-latency/lossy WAN link.
-5. Click **Save and Mount**.
-6. Within a couple of seconds, the drive card in **Configured Drives** switches to **Mounted** (green pill). Click **Open in Explorer** to browse `Z:\` like a normal Windows drive.
+4. Click **Save and Mount**.
+5. Within a couple of seconds, the drive card in **Configured Drives** switches to **Mounted** (green pill). Click **Open in Explorer** to browse `Z:\` like a normal Windows drive.
 
 ### Step 4: Preload & Cache Folders for Faster Access
 Use **Preload Folders** when you need to open folders containing many small files or media files in external software (without waiting on sequential Explorer reads):
 1. In **Configured Drives**, single-click a **Mounted** drive (green pill).
 2. Click **Preload Folders** in the left sidebar (below **Open in Explorer**).
-3. Click **Add Folder...**, browse to a folder inside that mounted drive (for example, `X:\my-dataset`), and click **OK**. Repeat to queue additional folders, or use **Remove Selected** / **Clear All** to adjust the list.
-4. Click **Start Preload**. The tool will:
+3. Click **Add Folder...**, browse to a folder inside that mounted drive (for example, `X:\my-dataset`), and click **OK**. Repeat to queue additional folders, or use **Remove Selected** / **Clear All** to adjust the list. Your selected folders, exclusions, and filter options are **saved automatically** per drive in `settings_multi.json` until you remove or clear them.
+4. *(Optional)* Adjust **Max File Size (MB)** (default **`10` MB**): files larger than this limit are skipped automatically—ideal for caching all CSV/JSON metadata across subfolders while skipping multi-hundred-MB video files. Leave **Preload MP4 headers (smart 64 KB head/tail)** checked to warm the first 64 KB of skipped `.mp4` files (and only read the trailing 64 KB if the MP4 `moov` atom is not at the start). Files already present in `C:\RcloneCache` are skipped automatically. Set **`0`** to cache all files regardless of size. You can also uncheck **Include subfolders** to cache only top-level files, or use **Add Exclude...** under **Exclude Folders (Optional)** to skip specific subfolders.
+5. Click **Start Preload**. The tool shows live non-blocking progress across 3 phases (`[1/3]` directory refresh, `[2/3]` file scan with live counts, and `[3/3]` 32-stream parallel download with MB/s speed, current file, and elapsed time):
    * Refresh and warm the directory listings in memory (`vfs/refresh`).
    * Warn you if the total size of the selected folders exceeds your configured **Max Cache Storage Size (GB)** in Global Settings.
    * Download all files in the selected folders into your local cache directory (default `C:\RcloneCache`) using up to 16 parallel streams while showing live file/MB progress.
@@ -89,7 +89,10 @@ Use **Preload Folders** when you need to open folders containing many small file
 
 ## 5. Detailed Reference: Global Settings
 
-Click **Global Settings** to configure paths, caching, transfer concurrency, network behavior, and read optimizations.
+Click **Global Settings** to configure paths, caching, transfer concurrency, network behavior, read optimizations, and optional custom OAuth credentials:
+
+* **Google Drive API - Custom OAuth Client (Optional):** Enter a custom **Client ID** and **Client Secret** (use **Show Secret** to unmask) to authenticate with your own Google OAuth2 client instead of rclone's shared built-in credentials (preventing Google sign-in rate limits). The Client Secret is encrypted on disk using Windows DPAPI (`dpapi:` prefix in `settings_multi.json`). Leave both blank to use rclone's default credentials. After saving changes, click **Sign In / Re-Authenticate** on the main window.
+  * **Requesting Credentials (NOAA/NMFS):** Submit a request for a Desktop OAuth2 Client ID & Secret through the [NMFS OCIO Fisheries Digital Service Portal](https://apps-st.fisheries.noaa.gov/jira/servicedesk/customer/portal/14/create/394). You can also open this portal directly from the in-app **User Guide → 4. Custom OAuth (NMFS Portal)** tab.
 
 ![Global Settings - Paths, Cache, and Transfer Performance](docs/images/settings-top.png)
 

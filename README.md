@@ -147,8 +147,9 @@ For workflows that read many small files or seek through large files directly on
 
 1. Select a **Mounted** drive in the **Configured Drives** sidebar.
 2. Click **Preload Folders** (below **Open in Explorer**).
-3. Click **Add Folder...** and select one or more folders inside that mounted drive.
-4. Click **Start Preload** to warm directory listings (`vfs/refresh`) and download all files in those folders into your configured `CacheDir` (default `C:\RcloneCache`) using up to 16 parallel streams.
+3. Click **Add Folder...** and select one or more folders inside that mounted drive. Selections, exclusions, and filter options persist automatically per drive until you remove or clear them.
+4. *(Optional)* Set **Max File Size (MB)** (default `10` MB to cache metadata/CSVs everywhere while skipping large video files; set `0` to cache all files), keep **Preload MP4 headers (smart 64 KB head/tail)** checked to warm skipped `.mp4` headers (reading only the first 64 KB if `moov` is at the start, plus trailing 64 KB otherwise), uncheck **Include subfolders** to cache only top-level files, or use **Add Exclude...** under **Exclude Folders** to skip specific subfolders. Files already in `CacheDir` are skipped automatically.
+5. Click **Start Preload** to run live 3-phase progress (`[1/3]` `vfs/refresh`, `[2/3]` background file scan, and `[3/3]` 32-stream parallel download with live MB/s speed and elapsed time) into your configured `CacheDir` (default `C:\RcloneCache`).
 5. Monitor progress in the bar or click **Cancel** to stop early. Once complete, applications reading those folders hit the local SSD cache directly.
 
 ## Folder Delete Behavior
@@ -169,6 +170,7 @@ Use `Settings` to adjust performance-related values:
 - `VFS Read Ahead (MB)`: amount of data rclone reads ahead for mounted-drive reads.
 - `Multi-thread Streams`: number of streams for larger downloads.
 - `Chunk Size (MB)`: read chunk size for VFS reads.
+- `Google Drive API - Custom OAuth Client (Optional)`: optional custom OAuth2 `Client ID` and `Client Secret` (stored encrypted via Windows DPAPI, with a `Show Secret` toggle). Leave blank to use rclone's shared built-in credentials; re-authenticate after saving changes.
 
 Higher values can improve throughput on fast networks, but they can also increase memory usage, API activity, and local cache pressure.
 
