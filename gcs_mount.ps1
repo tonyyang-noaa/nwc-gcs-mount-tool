@@ -1314,7 +1314,7 @@ function Start-MountJob($MountConfig) {
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
-                            <TextBlock Text="Need help tuning performance or hitting Google sign-in rate limits?" FontWeight="Bold" FontSize="12" Foreground="#1E1B4B"/>
+                            <TextBlock Text="Need help tuning performance or hitting Google sign-in rate limits?" FontWeight="Bold" FontSize="12" Foreground="#1E1B4B" TextWrapping="Wrap"/>
                             <TextBlock Text="Open the interactive User Guide for tutorials, tuning presets, and NMFS OCIO Custom OAuth instructions." FontSize="11.5" Foreground="#4338CA" TextWrapping="Wrap" Margin="0,2,0,0"/>
                         </StackPanel>
                         <Button Name="btnQuickGuide" Grid.Column="1" Content="Open Guide" Width="96" Height="30" FontSize="12" Background="#4F46E5" VerticalAlignment="Center"/>
@@ -2595,8 +2595,14 @@ function Show-UserGuideDialog {
                         </Border>
                         <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,8">
                             <StackPanel>
-                                <TextBlock Text="Step 4: Control Drives &amp; Preload Heavy Folders" FontWeight="Bold" FontSize="13.5" Foreground="#0F172A"/>
-                                <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#334155" Margin="0,4,0,0" Text="• Single-click any drive card to enable Open Drive, Preload, Connect, or Disconnect. Double-click a drive card to edit or delete it.&#10;• For folders with hundreds of small CSV/JSON files or video files, click Preload, add your folder(s), keep Max File Size at 10 MB + Preload MP4 headers checked, and click Start Preload to warm files into your local SSD cache before opening them in external software."/>
+                                <TextBlock Text="Step 4: Preload &amp; Cache Folders for Faster Access" FontWeight="Bold" FontSize="13.5" Foreground="#0F172A"/>
+                                <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#334155" Margin="0,4,0,0" Text="• Single-click a Mounted drive in Configured Drives and click Preload.&#10;• Click Add Folder... to queue one or more folders inside that drive (selections are saved per drive until removed).&#10;• Keep Max File Size (MB) at 10 + Preload MP4 headers checked to cache all CSV/JSON metadata and smart 64 KB MP4 headers without downloading full videos (set 0 for all files).&#10;• Optionally uncheck Include subfolders for root-only files, or click Add Exclude... to skip specific subfolders, then click Start Preload."/>
+                            </StackPanel>
+                        </Border>
+                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,8">
+                            <StackPanel>
+                                <TextBlock Text="Step 5: Edit, Disconnect, or Reconnect a Drive" FontWeight="Bold" FontSize="13.5" Foreground="#0F172A"/>
+                                <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#334155" Margin="0,4,0,0" Text="• Single-click any drive card to use Open Drive, Preload, Connect, or Disconnect.&#10;• Double-click a drive card to load its settings into the right panel, then click Update and Mount (or Delete to remove it)."/>
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -2683,6 +2689,25 @@ function Show-UserGuideDialog {
                                     <Button Name="btnOpenNmfsPortal" Content="Open NMFS OCIO Service Portal" Width="220" Height="32" Background="#2563EB" Margin="0,0,8,0"/>
                                     <Button Name="btnCopyNmfsUrl" Content="Copy Portal URL" Width="130" Height="32" Background="#475569"/>
                                 </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <TabItem Header="5. Troubleshooting &amp; Verify Cache" FontWeight="SemiBold">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="14">
+                    <StackPanel>
+                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="11" Margin="0,0,0,8">
+                            <StackPanel>
+                                <TextBlock Text="Verify Cache vs. Network Reads (PowerShell / Logs)" FontWeight="Bold" FontSize="13" Foreground="#0F172A"/>
+                                <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#334155" Margin="0,4,0,0" Text="• Check %APPDATA%\GCSMountApp\rclone_&lt;drive&gt;.log: every 60s it logs 'objects N ... total size X GiB'. If size stays flat while your app opens files, reads are hitting local SSD cache.&#10;• Or run in PowerShell (replace 5595 with your drive's RC port) before and after loading:&#10;  (Invoke-RestMethod http://127.0.0.1:5595/core/stats -Method Post).bytes&#10;• Or check Windows Resource Monitor (resmon.exe) → Network vs. Disk activity on rclone.exe."/>
+                            </StackPanel>
+                        </Border>
+                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="11">
+                            <StackPanel>
+                                <TextBlock Text="Common Fixes" FontWeight="Bold" FontSize="13" Foreground="#0F172A"/>
+                                <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#334155" Margin="0,4,0,0" Text="• 'Disconnected Network Drive' (red X) in Explorer: Open Settings and click Save Settings (accept UAC prompt to repair WinFsp.Np), then restart Explorer.&#10;• Slow small-file copying in Explorer: Explorer copies 1 file at a time; use Preload Folders or 'rclone copy --transfers 32' / 'robocopy /MT:16'.&#10;• Google sign-in rate limit: Request a dedicated Client ID &amp; Secret via Tab 4 and enter them at the top of Settings.&#10;• Logs &amp; config folder: %APPDATA%\GCSMountApp (settings_multi.json, rclone.log, rclone_&lt;drive&gt;.log)."/>
                             </StackPanel>
                         </Border>
                     </StackPanel>

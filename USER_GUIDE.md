@@ -38,14 +38,13 @@ The interface is divided into two areas:
 
 * **Left Sidebar (`Configured Drives`):**
   * Displays each saved bucket profile with its drive letter, bucket name, a live status pill (**Mounted** in green or **Disconnected** in gray), and tags (**Auto** for login auto-mount).
-  * **Open in Explorer:** Opens the selected mounted drive directly in Windows File Explorer.
-  * **Preload Folders:** Opens a folder selection window for the selected mounted drive so you can queue one or more folders to warm directory listings and cache all files locally in parallel before opening them in another application.
+  * **Open Drive / Preload:** Opens the selected mounted drive in Windows File Explorer, or opens the **Preload Folders** modal to warm directory listings and cache files locally in parallel.
   * **Connect / Disconnect:** Mounts or unmounts the selected drive without deleting its saved profile.
-  * **Global Settings:** Opens the performance, cache, and path configuration window.
+  * **Settings / User Guide:** Opens Global Settings or the built-in 5-tab **Interactive User Guide** (Quick Start Tutorial, Features, Performance Tuning, Custom OAuth via NMFS Portal, and Troubleshooting).
 * **Right Panel (`Connection Settings`):**
   * **Sign In / Re-Authenticate:** Connects your Google Cloud account via OAuth.
   * **New Drive / Delete:** Clears the form to create a new drive profile, or deletes the currently loaded profile.
-  * **Drive Form:** Configure Project ID, Bucket Name, Drive Letter, and Auto-mount.
+  * **Drive Form:** Configure Project ID, Bucket Name, Drive Letter, and Auto-mount, plus a quick **Open Guide** banner at the bottom.
 
 ---
 
@@ -66,10 +65,13 @@ The interface is divided into two areas:
 2. Choose an available **Drive Letter** (e.g., `Z:`).
 3. *(Optional)* Check **Auto-mount this drive at Windows login** if you want Windows to mount it automatically on startup.
 4. Click **Save and Mount**.
-5. Within a couple of seconds, the drive card in **Configured Drives** switches to **Mounted** (green pill). Click **Open in Explorer** to browse `Z:\` like a normal Windows drive.
+5. Within a couple of seconds, the drive card in **Configured Drives** switches to **Mounted** (green pill). Click **Open Drive** to browse `Z:\` like a normal Windows drive.
 
 ### Step 4: Preload & Cache Folders for Faster Access
-Use **Preload Folders** when you need to open folders containing many small files or media files in external software (without waiting on sequential Explorer reads):
+
+![Preload Folders Modal](docs/images/preload-folders.png)
+
+Use **Preload** when you need to open folders containing many small files or video files in external software (without waiting on sequential Explorer reads):
 1. In **Configured Drives**, single-click a **Mounted** drive (green pill).
 2. Click **Preload Folders** in the left sidebar (below **Open in Explorer**).
 3. Click **Add Folder...**, browse to a folder inside that mounted drive (for example, `X:\my-dataset`), and click **OK**. Repeat to queue additional folders, or use **Remove Selected** / **Clear All** to adjust the list. Your selected folders, exclusions, and filter options are **saved automatically** per drive in `settings_multi.json` until you remove or clear them.
@@ -91,10 +93,10 @@ Use **Preload Folders** when you need to open folders containing many small file
 
 Click **Global Settings** to configure paths, caching, transfer concurrency, network behavior, read optimizations, and optional custom OAuth credentials:
 
-* **Google Drive API - Custom OAuth Client (Optional):** Enter a custom **Client ID** and **Client Secret** (use **Show Secret** to unmask) to authenticate with your own Google OAuth2 client instead of rclone's shared built-in credentials (preventing Google sign-in rate limits). The Client Secret is encrypted on disk using Windows DPAPI (`dpapi:` prefix in `settings_multi.json`). Leave both blank to use rclone's default credentials. After saving changes, click **Sign In / Re-Authenticate** on the main window.
+* **Google Drive API - Custom OAuth Client (Optional):** Shown at the very top of Global Settings. Enter a custom **Client ID** and **Client Secret** (use **Show Secret** to unmask) to authenticate with your own Google OAuth2 client instead of rclone's shared built-in credentials (preventing Google sign-in rate limits). The Client Secret is encrypted on disk using Windows DPAPI (`dpapi:` prefix in `settings_multi.json`). Leave both blank to use rclone's default credentials. After saving changes, click **Sign In / Re-Authenticate** on the main window.
   * **Requesting Credentials (NOAA/NMFS):** Submit a request for a Desktop OAuth2 Client ID & Secret through the [NMFS OCIO Fisheries Digital Service Portal](https://apps-st.fisheries.noaa.gov/jira/servicedesk/customer/portal/14/create/394). You can also open this portal directly from the in-app **User Guide → 4. Custom OAuth (NMFS Portal)** tab.
 
-![Global Settings - Paths, Cache, and Transfer Performance](docs/images/settings-top.png)
+![Global Settings - Custom OAuth, Paths, and Cache](docs/images/settings-top.png)
 
 ### Executable Paths
 | Setting | Default | What It Does & When to Change |
@@ -120,8 +122,8 @@ Because Rclone runs with `--vfs-cache-mode full`, files are staged on local disk
 | **Read Ahead (MB)** | `256` MB | `0–65536` MB | Extra sequential data Rclone pre-fetches ahead of the current read position. Helps large sequential reads (video, archives, large backups). |
 | **Streams per Large File (`1–12`)** | `8` | `1–12` | Number of parallel HTTP streams Rclone uses to split a **single large file ($\ge 64\text{ MB}$)** and VFS chunked reads. Higher values (`8–12`) maximize throughput on fast networks; lower values (`2–4`) reduce socket/CPU load. |
 | **Read Chunk Size (MB)** | `64` MB | `1–4096` MB | Chunk size for VFS reads and multi-stream transfers. Larger chunks (`64–128` MB) reduce HTTP request overhead on fast links; smaller chunks (`16–32` MB) lower memory per stream. |
-| **Default to HTTP/1.1 (Disable HTTP/2) for new drives** | Unchecked (`False`) | On / Off | When checked, newly created drive profiles default to **Force HTTP/1.1 (`--disable-http2`)**. Existing drives keep their own per-drive checkbox setting. |
-| **Mount as Network Drive (`--network-mode`)** | Unchecked (`False`) | On / Off | Mounts drives via WinFsp Network Drive mode instead of a local volume. Keep **unchecked** for most Windows setups (avoids Windows Explorer showing a cosmetic "Disconnected Network Drive" red-X icon); enable only if you specifically need UNC/network-drive semantics. |
+| **Force HTTP/1.1 (Disable HTTP/2) for all drives** | Unchecked (`False`) | On / Off | Forces Rclone to use HTTP/1.1 (`--disable-http2`) across all mounts. **Leave unchecked** on normal networks (HTTP/2 multiplexing is much faster for small files); enable **only** behind strict corporate proxies/VPNs that drop HTTP/2. |
+| **Mount as Network Drive (`--network-mode`)** | Unchecked (`False`) | On / Off | Registers mounts as Windows Network Drives via WinFsp, avoiding Windows Search indexing and local-disk scanning delays. On Save, the app automatically verifies Windows' `WinFsp.Np` NetworkProvider registry entry and offers 1-click UAC repair if corrupted. |
 
 ![Global Settings - Read Optimization](docs/images/settings-bottom.png)
 
@@ -152,6 +154,8 @@ All application configuration and log files are stored under:
 
 **Common Troubleshooting Steps:**
 * **Drive fails to mount immediately:** Check the **Mount Failed** popup or inspect `%APPDATA%\GCSMountApp\rclone_<drive>.log` to verify WinFsp is installed and your `Cache Directory` is writable.
-* **Explorer shows a red X (`Disconnected Network Drive`):** Open **Global Settings**, ensure **Mount as Network Drive (`--network-mode`)** is unchecked, save, and remount.
-* **Browser does not open during Sign In:** Click **Sign In to Google Cloud** again; the app automatically terminates stuck `rclone.exe` auth processes holding port `53682`.
-* **Slow large-file downloads:** Increase **Streams per Large File** toward `10–12`, ensure **Cache Directory** is on an SSD, and test **Force HTTP/1.1** on that drive if behind a corporate proxy.
+* **Explorer shows a red X (`Disconnected Network Drive`):** Open **Settings** and click **Save Settings**—if `WinFsp.Np` is corrupted in Windows Registry, the app detects it and offers a 1-click UAC repair (restart Explorer afterward), or uncheck **Mount as Network Drive (`--network-mode`)**.
+* **Browser does not open during Sign In / Google rate limit:** Click **Sign In to Google Cloud** again (the app terminates stuck `rclone.exe` auth processes on port `53682`), or request a dedicated Client ID & Secret via the [NMFS OCIO Fisheries Digital Service Portal](https://apps-st.fisheries.noaa.gov/jira/servicedesk/customer/portal/14/create/394) and enter them at the top of **Settings**.
+* **Verify Cache vs. Network Reads:** Tail `%APPDATA%\GCSMountApp\rclone_<drive>.log` (watch `total size X GiB`), check `(Invoke-RestMethod http://127.0.0.1:5595/core/stats -Method Post).bytes` before and after loading a dataset, or inspect `rclone.exe` in Windows Resource Monitor (`resmon.exe`).
+
+![In-App Interactive User Guide](docs/images/user-guide.png)
