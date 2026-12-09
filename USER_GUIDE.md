@@ -12,8 +12,7 @@ Before launching the tool, make sure the following are installed on your Windows
 
 1. **WinFsp** (Windows File System Proxy) — provides the virtual filesystem driver that exposes cloud buckets as Windows drive letters.
 2. **Rclone (`rclone.exe`)** — handles Google Cloud authentication, VFS caching, and multi-threaded data transfers.
-3. **Google Cloud CLI (`gcloud`)** — used in the background to keep Cloud Console empty-folder records aligned when you delete folders from Explorer.
-4. **Google Cloud Permissions** — your Google account needs read/write permissions for the target GCS buckets.
+3. **Google Cloud Permissions** — your Google account needs read/write permissions for the target GCS buckets.
 
 > **Tip:** If `rclone.exe` and WinFsp are already in your Windows `PATH`, you do not need to enter their folder paths in Global Settings.
 

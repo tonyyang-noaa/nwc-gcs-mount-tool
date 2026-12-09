@@ -34,9 +34,7 @@ The repo also includes `gcs_mount_admin.ps1`, an administrative/maintenance vari
 - Windows with Windows PowerShell 5.1.
 - WinFsp installed.
 - `rclone.exe` installed.
-- Google Cloud CLI installed with `gcloud.cmd` or `gcloud.ps1` available.
 - Google account permissions for the target GCS buckets.
-- Access to create, list, and delete folder records in buckets that use hierarchical namespace.
 
 ## Run From PowerShell
 
